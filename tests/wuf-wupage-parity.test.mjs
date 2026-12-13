@@ -9,6 +9,13 @@ import { DEFAULT_SETTINGS, handleRuntimeMessage } from '../dist/wuf/index.js';
 // testing a separately provisioned, identical WuPage 1.5.5 checkout.
 const upstream = resolve(process.env.WUPAGE_SOURCE || '../wupage-1.5.5');
 const source = resolve(upstream, 'src/background/translation.ts');
+async function oracle() {
+  const [{ translateWithSettings }, { DEFAULT_SETTINGS: wuDefaults }] = await Promise.all([
+    loadModule(source), loadModule(resolve(upstream, 'src/shared/defaults.ts')),
+  ]);
+  return { translateWithSettings, wuDefaults };
+}
+
 async function loadModule(file) {
   const result = await build({ entryPoints: [file], bundle: true, platform: 'browser', format: 'esm', write: false,
     define: { 'import.meta.env.MODE': '"production"' }, logLevel: 'silent' });
@@ -16,9 +23,7 @@ async function loadModule(file) {
 }
 
 test('ordinary webpage sends WuPage 1.5.5 batch request and accepts its JSON array response', { skip: !existsSync(source) }, async () => {
-  const [{ translateWithSettings }, { DEFAULT_SETTINGS: wuDefaults }] = await Promise.all([
-    loadModule(source), loadModule(resolve(upstream, 'src/shared/defaults.ts')),
-  ]);
+  const { translateWithSettings, wuDefaults } = await oracle();
   const settings = structuredClone(DEFAULT_SETTINGS);
   settings.openccEnabled = false;
   settings.webpage.engine = 'openai-compat-online';
@@ -59,9 +64,7 @@ test('ordinary webpage sends WuPage 1.5.5 batch request and accepts its JSON arr
 
 for (const [engine, upstreamId] of [['google-translate', 'google-web-translate'], ['microsoft-translate', 'microsoft-web-translate']]) {
   test(`${engine} uses the original WuPage web service`, { skip: !existsSync(source) }, async () => {
-    const [{ translateWithSettings }, { DEFAULT_SETTINGS: wuDefaults }] = await Promise.all([
-      loadModule(source), loadModule(resolve(upstream, 'src/shared/defaults.ts')),
-    ]);
+    const { translateWithSettings, wuDefaults } = await oracle();
     const settings = structuredClone(DEFAULT_SETTINGS);
     settings.webpage.engine = engine;
     settings.openccEnabled = true;
@@ -178,10 +181,8 @@ test('an existing root OpenAI-compatible base URL keeps its WUF v1 endpoint', as
   } finally { globalThis.chrome = oldChrome; globalThis.fetch = oldFetch; }
 });
 
-test('17 LLM items use the same upstream batch boundaries and JSON parsing', { skip: !existsSync(source) }, async () => {
-  const [{ translateWithSettings }, { DEFAULT_SETTINGS: wuDefaults }] = await Promise.all([
-    loadModule(source), loadModule(resolve(upstream, 'src/shared/defaults.ts')),
-  ]);
+test('LLM batches match upstream boundaries and JSON parsing around each 16-item split', { skip: !existsSync(source) }, async () => {
+  const { translateWithSettings, wuDefaults } = await oracle();
   const settings = structuredClone(DEFAULT_SETTINGS);
   settings.webpage.engine = 'openai-compat-online';
   settings.providers.online.baseUrl = 'https://batch.example/v1'; settings.providers.online.model = 'batch-model';
@@ -197,15 +198,19 @@ test('17 LLM items use the same upstream batch boundaries and JSON parsing', { s
     calls.push(input.texts);
     return Response.json({ choices: [{ message: { content: JSON.stringify(input.texts.map(text => `譯:${text}`)) } }] });
   };
-  const texts = Array.from({ length: 17 }, (_, index) => `Item ${String(index).padStart(2, '0')}`);
   try {
-    const expected = await translateWithSettings(wu, { texts, sourceLang: 'auto', targetLang: 'zh-TW', preservePlaceholders: true });
-    const originalBatches = calls.splice(0).sort((a, b) => a[0].localeCompare(b[0]));
-    const actual = await handleRuntimeMessage({ type: 'wuf:wupage-translate', request: {
-      texts, sourceLanguage: 'auto', targetLanguage: 'zh-TW', engine: 'openai-compat-online', purpose: 'webpage', preservePlaceholders: true,
-    } });
-    assert.deepEqual(originalBatches.map(batch => batch.length), [16, 1]);
-    assert.deepEqual(calls.sort((a, b) => a[0].localeCompare(b[0])), originalBatches);
-    assert.equal(actual.ok, true); assert.deepEqual(actual.data.translations, expected.translations);
+    for (const size of [1, 15, 16, 17, 31, 32, 33]) {
+      const texts = Array.from({ length: size }, (_, i) => `Item ${size}-${String(i).padStart(2, '0')}`);
+      calls.length = 0;
+      const expected = await translateWithSettings(wu, { texts, sourceLang: 'auto', targetLang: 'zh-TW', preservePlaceholders: true });
+      const originalBatches = calls.splice(0).sort((a, b) => a[0].localeCompare(b[0]));
+      const actual = await handleRuntimeMessage({ type: 'wuf:wupage-translate', request: {
+        texts, sourceLanguage: 'auto', targetLanguage: 'zh-TW', engine: 'openai-compat-online', purpose: 'webpage', preservePlaceholders: true,
+      } });
+      assert.deepEqual(originalBatches.map(batch => batch.length),
+        Array.from({ length: Math.ceil(size / 16) }, (_, i) => Math.min(16, size - i * 16)));
+      assert.deepEqual(calls.sort((a, b) => a[0].localeCompare(b[0])), originalBatches);
+      assert.equal(actual.ok, true); assert.deepEqual(actual.data.translations, expected.translations);
+    }
   } finally { globalThis.chrome = oldChrome; globalThis.fetch = oldFetch; }
 });

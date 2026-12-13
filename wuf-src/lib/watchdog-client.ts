@@ -18,6 +18,10 @@ export interface WatchdogClientOptions {
   pollIntervalMs?: number;
 }
 
+function bearerHeaders(key?: string): Record<string, string> {
+  return key?.trim() ? { Authorization: `Bearer ${key.trim()}` } : {};
+}
+
 export function isLoopbackHostname(hostname: string): boolean {
   return ['127.0.0.1', 'localhost', '[::1]'].includes(hostname.toLowerCase());
 }
@@ -115,18 +119,11 @@ export function resolveSavedModelId(
   if (!trimmed) {
     return { resolved: '', normalizedFromAlias: false };
   }
-  const hasWatchdog = models.some(entry => entry.fromWatchdog);
-  if (hasWatchdog) {
-    if (trimmed.toLowerCase() === 'default') {
-      return { resolved: '', normalizedFromAlias: true };
-    }
-    for (const entry of models) {
-      if (entry.id === trimmed) {
-        return { resolved: entry.id, normalizedFromAlias: false };
-      }
-      if (entry.aliases?.includes(trimmed)) {
-        return { resolved: entry.id, normalizedFromAlias: true };
-      }
+  if (models.some(entry => entry.fromWatchdog)) {
+    if (trimmed.toLowerCase() === 'default') return { resolved: '', normalizedFromAlias: true };
+    if (!models.some(entry => entry.id === trimmed)) {
+      const match = models.find(entry => entry.fromWatchdog && entry.aliases?.includes(trimmed));
+      if (match) return { resolved: match.id, normalizedFromAlias: true };
     }
   }
   return { resolved: trimmed, normalizedFromAlias: false };
@@ -143,55 +140,40 @@ export async function fetchLocalModelEntries(
     throw new Error('Invalid local endpoint URL');
   }
   const modelsUrl = resolveModelsEndpointUrl(parsed.href);
-  const headers: Record<string, string> = {};
-  if (apiKey.trim()) {
-    headers.Authorization = `Bearer ${apiKey.trim()}`;
-  }
-  const response = await fetch(modelsUrl, {
-    ...(Object.keys(headers).length > 0 ? { headers } : {}),
-    ...(signal ? { signal } : {}),
-  });
+  const headers = bearerHeaders(apiKey);
+  const response = await fetch(modelsUrl, { headers, signal });
   if (!response.ok) {
     throw new Error(`Failed to load models from ${modelsUrl}: HTTP ${response.status}`);
   }
   const json: unknown = await response.json();
   const rawIds = extractRawModelIds(json);
 
-  const nameById = new Map<string, string>();
-  const aliasesById = new Map<string, string[]>();
-  let confirmedWatchdog = false;
-  let filteredIds = rawIds;
-
   if (isWatchdogLoopbackUrl(parsed.href, options)) {
     try {
       const statusUrl = new URL('/api/status', parsed).href;
       const statusResp = await fetch(statusUrl, {
-        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+        headers,
         signal: signal ?? AbortSignal.timeout(options?.probeTimeoutMs ?? 2000),
       });
       if (statusResp.ok) {
         const statusJson: unknown = await statusResp.json();
         if (isValidWatchdogStatus(statusJson) && Array.isArray(statusJson.models)) {
-          confirmedWatchdog = true;
-          const pathAliases = new Set<string>();
+          const metadata = new Map<string, LocalModelEntry>();
+          const paths = new Set<string>();
           for (const m of statusJson.models) {
-            const id = typeof m.id === 'string' ? m.id.trim() : '';
+            const id = typeof m?.id === 'string' ? m.id.trim() : '';
+            if (!id) continue;
             const name = typeof m.name === 'string' ? m.name.trim() : '';
             const path = typeof m.path === 'string' ? m.path.trim() : '';
-            if (id) {
-              if (name) nameById.set(id, name);
-              const aliases = [path, name].filter(
-                (a): a is string => Boolean(a) && a !== id,
-              );
-              if (aliases.length > 0) {
-                aliasesById.set(id, aliases);
-              }
+            const aliases = [path, name].filter(a => a && a !== id);
+            if (path && path !== id) paths.add(path);
+            if (name || aliases.length || !isModelPathOrDefaultAlias(id)) {
+              metadata.set(id, { id, name: name || id, ...(aliases.length ? { aliases } : {}), fromWatchdog: true });
             }
-            if (path && path !== id) pathAliases.add(path);
           }
-          filteredIds = rawIds.filter(
-            id => !pathAliases.has(id) && (!isModelPathOrDefaultAlias(id) || aliasesById.has(id) || nameById.has(id)),
-          );
+          return rawIds
+            .filter(id => metadata.has(id) || (!paths.has(id) && !isModelPathOrDefaultAlias(id)))
+            .map(id => metadata.get(id) ?? { id, name: id, fromWatchdog: true });
         }
       }
     } catch {
@@ -199,15 +181,7 @@ export async function fetchLocalModelEntries(
     }
   }
 
-  return filteredIds.map(id => {
-    const aliases = aliasesById.get(id);
-    return {
-      id,
-      name: nameById.get(id) || id,
-      ...(aliases ? { aliases } : {}),
-      fromWatchdog: confirmedWatchdog,
-    };
-  });
+  return rawIds.map(id => ({ id, name: id, fromWatchdog: false }));
 }
 
 export async function fetchLocalModelsCatalog(
@@ -259,9 +233,7 @@ async function prepareLocalServer(
   const wakeTimeoutMs = options?.wakeTimeoutMs ?? 130000;
   const startupDeadlineMs = options?.startupDeadlineMs ?? 15000;
   const pollIntervalMs = options?.pollIntervalMs ?? 600;
-  const authHeaders: Record<string, string> = options?.apiKey?.trim()
-    ? { Authorization: `Bearer ${options.apiKey.trim()}` }
-    : {};
+  const headers = bearerHeaders(options?.apiKey);
 
   type ProbeOutcome =
     | { kind: 'watchdog'; data: WatchdogStatusResponse }
@@ -272,7 +244,7 @@ async function prepareLocalServer(
     let response: Response;
     try {
       response = await fetch(checkUrl, {
-        ...(Object.keys(authHeaders).length > 0 ? { headers: authHeaders } : {}),
+        headers,
         signal: AbortSignal.timeout(probeTimeoutMs),
       });
     } catch {
@@ -354,7 +326,7 @@ async function prepareLocalServer(
     wakeUrl.searchParams.set('model', model);
   }
   const response = await fetch(wakeUrl.href, {
-    method: 'POST',
+    method: 'POST', headers,
     signal: AbortSignal.timeout(wakeTimeoutMs),
   });
   if (!response.ok) {
@@ -378,7 +350,11 @@ export async function ensureLocalLlamaServer(
     return;
   }
   const normalizedModel = model === 'default' ? '' : model.trim();
-  const key = JSON.stringify([url.origin, normalizedModel, options?.apiKey?.trim() || '']);
+  const key = JSON.stringify([
+    isWatchdogLoopbackUrl(url.href, options) ? new URL('/api/status', url).href : resolveModelsEndpointUrl(url.href),
+    normalizedModel, options?.apiKey?.trim() || '',
+    options?.probeTimeoutMs, options?.wakeTimeoutMs, options?.startupDeadlineMs, options?.pollIntervalMs,
+  ]);
   let pending = startingServers.get(key);
   if (!pending) {
     pending = prepareLocalServer(url, normalizedModel, options).finally(() => {
@@ -417,6 +393,7 @@ export async function probeWatchdogEndpoint(
   try {
     const statusUrl = new URL('/api/status', url).href;
     const response = await fetch(statusUrl, {
+      headers: bearerHeaders(options?.apiKey),
       signal: AbortSignal.timeout(options?.probeTimeoutMs ?? 2000),
     });
     if (!response.ok) {
@@ -470,7 +447,7 @@ export async function switchLocalModel(
   const switchUrl = new URL('/api/switch', url).href;
   const resp = await fetch(switchUrl, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { ...bearerHeaders(options?.apiKey), 'Content-Type': 'application/json' },
     body: JSON.stringify({ model }),
     signal: AbortSignal.timeout(options?.wakeTimeoutMs ?? 130000),
   });
@@ -478,4 +455,20 @@ export async function switchLocalModel(
     throw new Error(`切換模型失敗：HTTP ${resp.status}`);
   }
   return (await resp.json()) as WatchdogStatusResponse;
+}
+
+// A cancelled consumer must not cancel a shared server startup.
+export async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, cancelled]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
 }

@@ -39,145 +39,66 @@ export async function fetchWithTimeoutAndCancel(
   },
 ): Promise<Response> {
   const { timeoutMs, signal, provider } = options;
-  if (signal?.aborted) {
-    throw new WufProviderError('Request was cancelled by caller', {
-      code: 'ABORTED',
-      provider,
-    });
-  }
+  const cancelled = () => new WufProviderError('Request was cancelled by caller', { code: 'ABORTED', provider });
+  if (signal?.aborted) throw cancelled();
 
   const controller = new AbortController();
-  let timedOut = false;
-  let callerAborted = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-
+  let termination: WufProviderError | undefined;
   let rejectTermination!: (err: WufProviderError) => void;
-  const terminationPromise = new Promise<never>((_, reject) => {
-    rejectTermination = reject;
-  });
-  // Prevent unhandledRejection when termination occurs outside an active race.
-  terminationPromise.catch(() => {});
+  const stopped = new Promise<never>((_, reject) => { rejectTermination = reject; });
+  // Cancellation can happen in the gap between headers and body consumption.
+  stopped.catch(() => {});
 
-  let listenerAttached = false;
-  const cleanup = () => {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-    if (listenerAttached && signal) {
-      listenerAttached = false;
-      signal.removeEventListener('abort', onCallerAbort);
-    }
-  };
-
-  const onCallerAbort = () => {
-    if (callerAborted || timedOut) return;
-    callerAborted = true;
-    controller.abort(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
-    cleanup();
-    rejectTermination(
-      new WufProviderError('Request was cancelled by caller', {
-        code: 'ABORTED',
-        provider,
-      }),
-    );
-  };
-  if (signal) {
-    listenerAttached = true;
-    signal.addEventListener('abort', onCallerAbort);
+  let cleaned = false;
+  function cleanup() {
+    if (cleaned) return;
+    cleaned = true;
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onCallerAbort);
   }
-
-  timer = setTimeout(() => {
-    if (callerAborted || timedOut) return;
-    timedOut = true;
-    controller.abort(new DOMException('TimeoutError', 'TimeoutError'));
+  function stop(error: WufProviderError, reason: unknown) {
+    if (termination) return;
+    termination = error;
     cleanup();
-    rejectTermination(
-      new WufProviderError(`Request timed out after ${timeoutMs}ms`, {
-        code: 'TIMEOUT',
-        provider,
-      }),
-    );
-  }, timeoutMs);
+    rejectTermination(error);
+    controller.abort(reason);
+  }
+  const onCallerAbort = () => stop(cancelled(), signal?.reason);
+  const timer = setTimeout(() => stop(
+    new WufProviderError(`Request timed out after ${timeoutMs}ms`, { code: 'TIMEOUT', provider }),
+    new DOMException('TimeoutError', 'TimeoutError'),
+  ), timeoutMs);
   (timer as { unref?: () => void }).unref?.();
-
-  const mapTerminatedError = (err: unknown): WufProviderError => {
-    if (err instanceof WufProviderError) return err;
-    if (timedOut) {
-      return new WufProviderError(`Request timed out after ${timeoutMs}ms`, {
-        code: 'TIMEOUT',
-        provider,
-        cause: err,
-      });
-    }
-    if (callerAborted || signal?.aborted) {
-      return new WufProviderError('Request was cancelled by caller', {
-        code: 'ABORTED',
-        provider,
-        cause: err,
-      });
-    }
-    return new WufProviderError(
-      err instanceof Error ? err.message : String(err),
-      {
-        code: 'HTTP_ERROR',
-        provider,
-        cause: err,
-      },
-    );
-  };
-
-  const wrapBodyReader = <T>(originalFn: () => Promise<T>): (() => Promise<T>) => {
-    return async (): Promise<T> => {
-      if (timedOut) {
-        throw new WufProviderError(`Request timed out after ${timeoutMs}ms`, {
-          code: 'TIMEOUT',
-          provider,
-        });
-      }
-      if (callerAborted || signal?.aborted) {
-        throw new WufProviderError('Request was cancelled by caller', {
-          code: 'ABORTED',
-          provider,
-        });
-      }
-      try {
-        return await Promise.race([originalFn(), terminationPromise]);
-      } catch (err) {
-        if (err instanceof WufProviderError || timedOut || callerAborted || signal?.aborted) {
-          throw mapTerminatedError(err);
-        }
-        throw err;
-      } finally {
-        cleanup();
-      }
-    };
-  };
+  signal?.addEventListener('abort', onCallerAbort, { once: true });
 
   let response: Response;
   try {
-    const fetchPromise = fetch(url, {
-      ...init,
-      signal: controller.signal,
-    });
-    response = await Promise.race([fetchPromise, terminationPromise]);
+    response = await Promise.race([fetch(url, { ...init, signal: controller.signal }), stopped]);
   } catch (err) {
     cleanup();
-    throw mapTerminatedError(err);
+    if (termination) throw termination;
+    if (err instanceof WufProviderError) throw err;
+    throw new WufProviderError(err instanceof Error ? err.message : String(err), {
+      code: 'HTTP_ERROR', provider, cause: err,
+    });
   }
 
-  Object.defineProperty(response, 'json', {
-    value: wrapBodyReader(response.json.bind(response)),
-    configurable: true,
-  });
-  Object.defineProperty(response, 'text', {
-    value: wrapBodyReader(response.text.bind(response)),
-    configurable: true,
-  });
-  Object.defineProperty(response, 'arrayBuffer', {
-    value: wrapBodyReader(response.arrayBuffer.bind(response)),
-    configurable: true,
-  });
+  for (const name of ['json', 'text', 'arrayBuffer', 'blob', 'formData', 'bytes'] as const) {
+    const read = response[name]?.bind(response);
+    if (typeof read !== 'function') continue;
+    Object.defineProperty(response, name, {
+      configurable: true,
+      value: async () => {
+        try {
+          if (termination) throw termination;
+          if (signal?.aborted) throw cancelled();
+          return await Promise.race([read(), stopped]);
+        } finally {
+          cleanup();
+        }
+      },
+    });
+  }
   if (response.body && typeof response.body.cancel === 'function') {
     const originalCancel = response.body.cancel.bind(response.body);
     Object.defineProperty(response.body, 'cancel', {

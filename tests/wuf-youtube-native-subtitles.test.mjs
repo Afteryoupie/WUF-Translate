@@ -857,6 +857,31 @@ test('content-youtube blocks tlang payloads, handles native Chinese passthrough 
   }
 
   // Case 1: tlang timedtext payload is ignored and triggers guarded wuf-yt-request-tracks once
+  for (const languageCode of ['zh-TW', 'zh-CN', 'off']) {
+    const h = createContentHarness({ openccEnabled: true });
+    try {
+      await h.wuf.translateYouTubeSubtitles();
+      const state = h.wuf.YT;
+      const generation = state.sessionGen;
+      state.translatingWindows.add(2);
+      state.translatedWindows.add(1);
+      if (languageCode === 'off') {
+        h.win.dispatchEvent({ type: 'keydown', key: 'c', altKey: true, preventDefault() {} });
+        assert.equal(state.active, false);
+      } else {
+        const track = { languageCode, vssId: '.' + languageCode };
+        h.win.dispatchEvent(new h.MockCustomEvent('wuf-yt-tracks-response', {
+          detail: { tracks: [track], activeTrack: track },
+        }));
+      }
+      assert.equal(state.translatingWindows.size, 0, languageCode);
+      assert.ok(state.sessionGen > generation, languageCode);
+      assert.equal(state.translatedWindows.has(1), languageCode === 'off');
+    } finally {
+      h.wuf.destroy?.();
+    }
+  }
+
   const h1 = createContentHarness({ openccEnabled: true });
   try {
     await h1.wuf.translateYouTubeSubtitles();

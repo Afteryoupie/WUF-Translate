@@ -8,6 +8,7 @@ import { isOpenRouter } from '../lib/provider-performance.ts';
 import { localModelForPlatform } from '../lib/provider-profiles.ts';
 import {
   ensureLocalLlamaServer,
+  raceWithAbort,
   parseHttpUrl,
   type WatchdogClientOptions,
 } from '../lib/watchdog-client.ts';
@@ -219,24 +220,7 @@ export async function translateWithOpenAICompat(
   }
 
   if (provider.profileType === 'local') {
-    try {
-      await ensureLocalLlamaServer(provider.baseUrl, effectiveModel, {
-        ...watchdogOptions,
-        apiKey: provider.apiKey,
-      });
-    } catch (err) {
-      if (err instanceof WufProviderError) {
-        throw err;
-      }
-      throw new WufProviderError(
-        err instanceof Error ? err.message : String(err),
-        {
-          code: 'WATCHDOG_ERROR',
-          provider: providerTag,
-          cause: err,
-        },
-      );
-    }
+    await waitForLocalModel(provider, effectiveModel, signal, watchdogOptions);
   } else {
     await waitForFreeRequest(
       { baseUrl: provider.baseUrl, model: effectiveModel },
@@ -270,7 +254,7 @@ export async function translateWithOpenAICompat(
   if (!response.ok) {
     const errMsg = await extractHttpErrorMessage(response);
     throw new WufProviderError(errMsg, {
-      code: /\bsafety guardrails were triggered\b/i.test(errMsg) ? 'CONTENT_REJECTED' : 'HTTP_ERROR',
+      code: /\bsafety\s+guardrails\s+were\s+triggered\b/i.test(errMsg) ? 'CONTENT_REJECTED' : 'HTTP_ERROR',
       provider: providerTag,
       status: response.status,
     });
@@ -361,4 +345,21 @@ export async function translateWithOpenAICompat(
     translations: parts,
     effectiveModel,
   };
+}
+
+export async function waitForLocalModel(
+  provider: ActiveProviderConfig, model: string, signal?: AbortSignal, options?: WatchdogClientOptions,
+): Promise<void> {
+  signal?.throwIfAborted();
+  try {
+    await raceWithAbort(ensureLocalLlamaServer(provider.baseUrl, model, {
+      ...options, apiKey: provider.apiKey,
+    }), signal);
+    signal?.throwIfAborted();
+  } catch (err) {
+    if (signal?.aborted || err instanceof WufProviderError) throw err;
+    throw new WufProviderError(err instanceof Error ? err.message : String(err), {
+      code: 'WATCHDOG_ERROR', provider: 'openai-compat-local', cause: err,
+    });
+  }
 }

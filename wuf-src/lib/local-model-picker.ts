@@ -18,15 +18,17 @@ export interface PickerControlLike {
   dispatchEvent: (event: Event) => boolean;
 }
 
+type PickerField = Pick<PickerControlLike, 'value' | 'hidden' | 'addEventListener' | 'dispatchEvent'>;
+
 export interface LocalModelPickerBindings {
-  baseUrl: PickerControlLike;
-  input: PickerControlLike;
+  baseUrl: PickerField;
+  input: PickerField;
   select: PickerControlLike;
-  refresh: PickerControlLike;
-  clear: PickerControlLike;
-  status: PickerControlLike;
+  refresh?: Pick<PickerControlLike, 'disabled' | 'addEventListener'>;
+  clear?: Pick<PickerControlLike, 'addEventListener'>;
+  status?: Pick<PickerControlLike, 'textContent'>;
   hint?: PickerControlLike;
-  apiKey?: PickerControlLike;
+  apiKey?: PickerField;
   t: (key: string) => string;
   getProviderType?: () => ProviderProfileType;
   onModelChange?: (model: string) => void;
@@ -68,148 +70,74 @@ function populateSelectOptions(
   return { resolved, normalizedFromAlias };
 }
 
-/**
- * Binds a local /v1/models dropdown selector with refresh, manual clear to
- * server default (''), offline preservation of saved models, and stale response
- * protection when switching endpoints or provider types.
- */
-export function bindLocalModelPicker(bindings: LocalModelPickerBindings): () => Promise<void> {
-  const {
-    baseUrl,
-    input,
-    select,
-    refresh,
-    clear,
-    status,
-    apiKey,
-    t,
-    getProviderType,
-    onModelChange,
-  } = bindings;
+// Only controls on the same settings form share an in-flight catalog.
+const catalogs = new WeakMap<PickerField, {
+  endpoint: string; key: string; request: Promise<LocalModelEntry[]>;
+}>();
 
+function loadCatalog(base: PickerField, endpoint: string, key: string) {
+  const active = catalogs.get(base);
+  if (active?.endpoint === endpoint && active.key === key) return active.request;
+  const request = fetchLocalModelEntries(endpoint, key).finally(() => {
+    if (catalogs.get(base)?.request === request) catalogs.delete(base);
+  });
+  catalogs.set(base, { endpoint, key, request });
+  return request;
+}
+
+export function bindLocalModelPicker(bindings: LocalModelPickerBindings): () => Promise<void> {
+  const { baseUrl, input, select, refresh, clear, status, apiKey, t, getProviderType, onModelChange } = bindings;
   let refreshToken = 0;
   let selectionToken = 0;
-  let syncingInput = false;
-
-  const isLocalActive = (): boolean => {
-    if (getProviderType) {
-      return getProviderType() === 'local';
-    }
-    return inferProviderType(baseUrl.value) === 'local';
+  const local = () => (getProviderType?.() ?? inferProviderType(baseUrl.value)) === 'local';
+  const setStatus = (message: string) => {
+    if (status) status.textContent = message;
   };
-
-  const notifyModelInput = (nextValue: string): void => {
-    input.value = nextValue;
-    select.value = nextValue;
-    syncingInput = true;
-    try {
-      input.dispatchEvent(new Event('input'));
-    } finally {
-      syncingInput = false;
-    }
-    onModelChange?.(nextValue);
+  const notify = (value: string) => {
+    input.value = select.value = value;
+    input.dispatchEvent(new Event('input', { bubbles: !refresh }));
+    onModelChange?.(value);
   };
+  input.addEventListener('input', () => { selectionToken++; });
+  select.addEventListener('change', () => notify(select.value));
+  clear?.addEventListener('click', () => notify(''));
 
-  select.addEventListener('change', () => {
-    selectionToken++;
-    notifyModelInput(select.value);
-  });
-
-  clear.addEventListener('click', () => {
-    selectionToken++;
-    notifyModelInput('');
-  });
-
-  input.addEventListener('input', () => {
-    if (!syncingInput) {
-      selectionToken++;
-    }
-  });
-
-  const update = async (): Promise<void> => {
-    const currentRefreshToken = ++refreshToken;
-    const currentSelectionToken = selectionToken;
-
-    if (!isLocalActive()) {
+  const update = async () => {
+    const token = ++refreshToken;
+    const selection = selectionToken;
+    const endpoint = baseUrl.value.trim();
+    const key = apiKey?.value.trim() ?? '';
+    const active = local();
+    if (refresh) refresh.disabled = active;
+    setStatus(active ? t('options.localModel.loading') : '');
+    if (!active) {
       input.hidden = false;
       select.hidden = true;
-      refresh.disabled = false;
-      status.textContent = '';
       return;
     }
 
-    const endpoint = baseUrl.value.trim();
-    const key = apiKey?.value?.trim() || '';
-    refresh.disabled = true;
-    status.textContent = t('options.localModel.loading');
-
-    try {
-      const models = await fetchLocalModelEntries(endpoint, key);
-      if (currentRefreshToken !== refreshToken) {
-        return;
-      }
-      if (!isLocalActive()) {
-        input.hidden = false;
-        select.hidden = true;
-        status.textContent = '';
-        return;
-      }
-      if (currentSelectionToken !== selectionToken) {
-        status.textContent = t('options.localModel.ready');
-        return;
-      }
-      const currentSaved = input.value.trim();
-      const { resolved, normalizedFromAlias } = populateSelectOptions(
-        select,
-        models,
-        currentSaved,
-        t('options.localModel.serverDefault'),
-      );
-      if (normalizedFromAlias && resolved !== currentSaved) {
-        notifyModelInput(resolved);
-      }
-      input.hidden = true;
-      select.hidden = false;
-      status.textContent = t('options.localModel.ready');
-    } catch {
-      if (currentRefreshToken !== refreshToken) {
-        return;
-      }
-      if (!isLocalActive()) {
-        input.hidden = false;
-        select.hidden = true;
-        status.textContent = '';
-        return;
-      }
-      if (currentSelectionToken !== selectionToken) {
-        status.textContent = t('options.localModel.offlineError');
-        return;
-      }
-      const currentSaved = input.value.trim();
-      populateSelectOptions(
-        select,
-        [],
-        currentSaved,
-        t('options.localModel.serverDefault'),
-      );
+    const models = await loadCatalog(baseUrl, endpoint, key).catch(() => null);
+    if (token !== refreshToken) return;
+    if (refresh) refresh.disabled = false;
+    if (!local() || baseUrl.value.trim() !== endpoint || (apiKey?.value.trim() ?? '') !== key) {
       input.hidden = false;
-      select.hidden = false;
-      select.value = currentSaved;
-      status.textContent = t('options.localModel.offlineError');
-    } finally {
-      if (currentRefreshToken === refreshToken) {
-        refresh.disabled = false;
-      }
+      select.hidden = true;
+      setStatus('');
+      return;
     }
+    setStatus(t(models ? 'options.localModel.ready' : 'options.localModel.offlineError'));
+    if (selection !== selectionToken) return;
+    const saved = input.value.trim();
+    const { resolved, normalizedFromAlias } = populateSelectOptions(
+      select, models ?? [], saved, t('options.localModel.serverDefault'),
+    );
+    input.hidden = models !== null || !refresh;
+    select.hidden = false;
+    if (normalizedFromAlias && resolved !== saved) notify(resolved);
   };
 
-  refresh.addEventListener('click', () => {
-    void update();
-  });
-
-  baseUrl.addEventListener('change', () => {
-    void update();
-  });
-
+  refresh?.addEventListener('click', () => void update());
+  baseUrl.addEventListener('change', () => void update());
+  apiKey?.addEventListener('change', () => void update());
   return update;
 }

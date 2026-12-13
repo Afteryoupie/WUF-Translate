@@ -7,7 +7,7 @@ const errorLabels: Record<string, string> = {
 
 export function stripSpeakerPrefix(text: unknown): string {
   return String(text ?? '')
-    .replace(/^[ \t]*(?:>{2,}|＞{2,}|≫)[ \t]*/gm, '')
+    .replace(/^[ \t]*(?:(?:>{2,}|＞{2,}|≫)[ \t]*)+/gm, '')
     .trim();
 }
 
@@ -90,19 +90,6 @@ export interface DecisionSettingsShape {
   };
 }
 
-function buildDecisionEngineFromSettings(
-  settings: DecisionSettingsShape | undefined,
-): { engine: SubtitleDecisionEngine; targetLanguage: string } {
-  const sub = settings?.subtitles;
-  const targetLanguage =
-    sub?.targetLanguage || settings?.targetLanguage || 'zh-TW';
-
-  return {
-    targetLanguage,
-    engine: new SubtitleDecisionEngine(),
-  };
-}
-
 export async function runSubtitleDecisionPipeline(
   payload: SubtitleDecisionPayload,
   settings: DecisionSettingsShape,
@@ -115,22 +102,11 @@ export async function runSubtitleDecisionPipeline(
     log?: (report: SubtitleDecisionReport) => void;
   } = {},
 ): Promise<SubtitleDecisionResponse> {
-  if (Array.isArray(payload?.texts)) {
-    const texts = payload.texts.map(stripSpeakerPrefix);
-    if (texts.some((text, i) => text !== payload.texts[i])) {
-      payload = { ...payload, texts };
-    }
-  }
-  const resolved = buildDecisionEngineFromSettings(settings);
-  if (!Array.isArray(payload?.texts) || !payload.texts.length) {
-    return translate(payload);
-  }
-  const engine = options.engine || resolved.engine;
-  const target = resolved.targetLanguage;
+  if (!Array.isArray(payload?.texts) || !payload.texts.length) return translate(payload);
+  const engine = options.engine ?? new SubtitleDecisionEngine();
+  const target = settings?.subtitles?.targetLanguage || settings?.targetLanguage || 'zh-TW';
   const sourceLanguage = payload.sourceLanguage || 'auto';
-  const texts = payload.texts.map(text =>
-    String(text).replace(soundTags, ' ').trim(),
-  );
+  const texts = payload.texts.map(text => stripSpeakerPrefix(String(text ?? '').replace(soundTags, ' ')));
   const verdicts = await engine.evaluateBatch(texts, target, sourceLanguage);
   const intentionalEmpty: number[] = [];
   const preservedIndices: number[] = [];
@@ -184,15 +160,15 @@ export async function runSubtitleDecisionPipeline(
     );
     if (engine.lastError) errors.push(engine.lastError);
     report.checked = reviews.length;
-    report.modelDecisions = 0;
     const bad = reviews.flatMap((review, i) => (review.needs_repair ? [i] : []));
     if (bad.length) {
       report.repairAttempted = bad.length;
+      const repairSources = bad.map(i => sources[i]);
       let repaired: SubtitleDecisionResponse | undefined;
       try {
         repaired = await translate({
           ...payload,
-          texts: bad.map(i => sources[i]),
+          texts: repairSources,
           skipCache: true,
           deferSubtitleCache: true,
           decisionRepair: bad.map(i => ({
@@ -212,7 +188,7 @@ export async function runSubtitleDecisionPipeline(
           ? repaired.result
           : bad.map(() => null);
       const finalReviews = await engine.reviewFormatBatch(
-        bad.map(i => sources[i]),
+        repairSources,
         candidates,
       );
       report.checked += finalReviews.length;

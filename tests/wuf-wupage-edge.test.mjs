@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { buildSync } from 'esbuild';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, mkdir, writeFile } from 'node:fs/promises';
@@ -88,16 +89,18 @@ test('Edge loads the complete extension: WuPage engine through real content/back
     '-keyout', join(profile, 'key.pem'), '-out', join(profile, 'cert.pem')], { stdio: 'ignore' });
   const youtubeServer = createHttpsServer({ key: await readFile(join(profile, 'key.pem')), cert: await readFile(join(profile, 'cert.pem')) }, (...args) => { void handler(...args); });
   await new Promise(resolve => youtubeServer.listen(0, '127.0.0.1', resolve));
+  const extension = resolve(process.env.WUF_MODULE_ROOT || 'dist/wuf');
   const child = spawn(edge, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
     '--no-proxy-server', '--ignore-certificate-errors', '--host-resolver-rules=MAP www.youtube.com 127.0.0.1',
-    `--user-data-dir=${profile}`, '--remote-debugging-port=0', `--load-extension=${resolve('dist/wuf')}`, `--disable-extensions-except=${resolve('dist/wuf')}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    `--user-data-dir=${profile}`, '--remote-debugging-port=0', `--load-extension=${extension}`, `--disable-extensions-except=${extension}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
   let diagnostics = ''; child.stderr.on('data', chunk => { diagnostics += chunk; });
   const clients = [];
   try {
     const portFile = await until(async () => readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => ''), 'Edge debugging endpoint');
     const port = portFile.split('\n')[0];
     const targets = async () => (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-    const workerTarget = await until(async () => (await targets()).find(target => target.type === 'service_worker' && target.url.endsWith('/background.js')), 'unpacked extension worker');
+    const { extensionId } = JSON.parse(await readFile('wuf-src/identity.json', 'utf8'));
+    const workerTarget = await until(async () => (await targets()).find(target => target.type === 'service_worker' && target.url === `chrome-extension://${extensionId}/background.js`), 'unpacked extension worker');
     const worker = await connect(workerTarget.webSocketDebuggerUrl); clients.push(worker);
     await worker.send('Runtime.enable');
     await until(() => evaluate(worker, `typeof chrome !== 'undefined' && !!chrome.storage?.sync`), 'extension worker APIs');
@@ -114,6 +117,29 @@ test('Edge loads the complete extension: WuPage engine through real content/back
     const options = await connect(optionsInfo.webSocketDebuggerUrl); clients.push(options);
     await until(() => evaluate(options, `document.readyState==='complete' && !!document.querySelector('#wuf-tab-btn-webpage')`), 'options loaded');
     await until(() => evaluate(options, `document.querySelector('#wuf-local-concurrency').value !== ''`), 'local concurrency setting loaded');
+    const cacheModule = buildSync({ entryPoints: ['wuf-src/lib/cache-manager.ts'], bundle: true,
+      format: 'iife', globalName: 'cacheFixture', write: false }).outputFiles[0].text;
+    assert.deepEqual(await evaluate(options, `(async () => {
+      ${cacheModule}
+      const { CacheManager } = cacheFixture;
+      const a = new CacheManager(0), b = new CacheManager(0);
+      const item = { text: 'test', engine: 'fixture', targetLang: 'ja', translatedText: '訳文' };
+      await a.clear();
+      await a.set(item);
+      const restored = await b.get(item);
+      await a.set({ ...item, ttlMs: 1 });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      const expired = await b.get(item);
+      const count = await new Promise(resolve => {
+        const open = indexedDB.open('wuf_cache_db');
+        open.onsuccess = () => {
+          const req = open.result.transaction('translations').objectStore('translations').count();
+          req.onsuccess = () => { open.result.close(); resolve(req.result); };
+        };
+      });
+      await Promise.all([a.set(item), a.clear()]);
+      return [restored, expired, count, await b.get(item)];
+    })()`), ['訳文', null, 0, null]);
     assert.deepEqual(await evaluate(options, `(() => {
       const local = document.querySelector('#wuf-local-concurrency');
       const online = document.querySelector('#wuf-online-concurrency');

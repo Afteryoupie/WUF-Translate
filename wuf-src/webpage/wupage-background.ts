@@ -15,11 +15,11 @@ import {
 export async function translateWuPage(
   request: TranslationRequest, settings: WufSettings, secrets: WufLocalSecrets, signal?: AbortSignal, bypassCache = false,
 ): Promise<TranslationResponse & { cached: number }> {
-  const wu = structuredClone(DEFAULT_SETTINGS);
   const engine = request.engine;
   if (engine === 'openai-compat-local') {
     return await translateLocalWebpage(request, settings, secrets, signal, bypassCache);
   }
+  const wu = structuredClone(DEFAULT_SETTINGS);
   let provider: ProviderConfig;
   let model = '';
   let timeoutMs: number | undefined;

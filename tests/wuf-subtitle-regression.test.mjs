@@ -12,7 +12,7 @@ import {
   getCurrentWatchVideoId,
   globalCacheManager,
   handleRuntimeMessage,
-  heuristicMergeAsr,
+  hasDisplayCue, heuristicMergeAsr,
   parseYouTubeTimedTextJson3,
   runSubtitleDecisionPipeline,
   splitLongSubtitleCue,
@@ -77,7 +77,7 @@ test('seeking backward and overlapping window tails select one cue at the correc
 
 test('cached repeated dialogue receives cues at each occurrence without duplicating window retries', () => {
   const state = { displayCues: [] };
-  const ctx = vm.createContext({ state, subtitleTranslationCache: new Map(),
+  const ctx = vm.createContext({ state, hasDisplayCue, subtitleTranslationCache: new Map(),
     normalizeCaptionKey: s => s.toLowerCase(), splitLongSubtitleCue });
   const appendSource = source.slice(source.indexOf('  const appendSentenceCues ='), source.indexOf('  const translateWindowByIndex ='));
   vm.runInContext(transformSync(appendSource + '\nglobalThis.append = appendSentenceCues;', { loader: 'ts' }).code, ctx);
@@ -178,14 +178,14 @@ test('actual subtitle runtime filters tags, retries malformed output, and caches
 
 test('YouTube window merges ASR locally and forwards captured language to translation', async () => {
   const ytSource = readFileSync(new URL('../wuf-src/content/content-youtube.ts', import.meta.url), 'utf8');
-  const windowFn = ytSource.slice(ytSource.indexOf('  const translateWindowByIndex ='), ytSource.indexOf('  let aheadOfTimeWorkerRunning'));
+  const windowFn = ytSource.slice(ytSource.indexOf('  let indexedSentences:'), ytSource.indexOf('  let aheadOfTimeWorkerGen'));
   const messages = [];
   const state = { active: true, sessionGen: 1, rawSegments: [
     { text: 'Hello', startMs: 0, endMs: 500 }, { text: 'there.', startMs: 600, endMs: 1100 },
-  ], translatedWindows: new Set(), translatingWindows: new Set(), sourceLanguage: 'en', isAsr: true };
+  ], displayCues: [], translatedSentenceKeys: new Set(), translatedWindows: new Set(), translatingWindows: new Set(), sourceLanguage: 'en', isAsr: true };
   const ctx = vm.createContext({ state, URL,
     normalizeCaptionKey: s => s, appendSentenceCues: () => {},
-    heuristicMergeAsr: rows => [{ text: rows.map(s => s.text).join(' '), sourceSegs: rows }],
+    hasDisplayCue, heuristicMergeAsr,
     sendWufRuntimeMessage: async message => {
       messages.push(message);
       if (message.type === 'wuf:get-settings') return { ok: true, data: { runtimeSettings: { subtitles: {
@@ -268,7 +268,7 @@ test('translateWithGoogle preserves input ordering under out-of-order concurrent
 
 test('Cross-window heuristicMergeAsr translates complete sentences across 30s boundaries without gaps or duplicate requests', async () => {
   const ytSource = readFileSync(new URL('../wuf-src/content/content-youtube.ts', import.meta.url), 'utf8');
-  const windowFn = ytSource.slice(ytSource.indexOf('  const translateWindowByIndex ='), ytSource.indexOf('  let aheadOfTimeWorkerRunning'));
+  const windowFn = ytSource.slice(ytSource.indexOf('  let indexedSentences:'), ytSource.indexOf('  let aheadOfTimeWorkerGen'));
   const sentBatches = [];
   const state = {
     active: true,
@@ -280,6 +280,7 @@ test('Cross-window heuristicMergeAsr translates complete sentences across 30s bo
       { text: 'Next complete line.', startMs: 33000, endMs: 35000 },
     ],
     displayCues: [],
+    translatedSentenceKeys: new Set(),
     translatedWindows: new Set(),
     translatingWindows: new Set(),
     sourceLanguage: 'en',
@@ -292,12 +293,12 @@ test('Cross-window heuristicMergeAsr translates complete sentences across 30s bo
     appendSentenceCues: (sentence, translation) => {
       state.displayCues.push({ startMs: sentence.startMs, endMs: sentence.endMs, text: translation, sourceText: sentence.text });
     },
-    heuristicMergeAsr,
+    hasDisplayCue, heuristicMergeAsr,
     sendWufRuntimeMessage: async message => {
       if (message.type === 'wuf:get-settings') {
         return { ok: true, data: { runtimeSettings: { subtitles: { batchWindowSec: 30, engine: 'openai-compat-online', targetLanguage: 'zh-TW' } } } };
       }
-      sentBatches.push(message.request.texts);
+      sentBatches.push([...message.request.texts]);
       return { ok: true, data: { translations: message.request.texts.map(t => `T:${t}`) } };
     },
   });
@@ -1394,5 +1395,124 @@ test('status badge & diagnostics (local and Google): <300ms no waiting badge, >=
     } finally {
       env.wuf.destroy?.();
     }
+  }
+});
+
+test('online windows retry only missing positions and preserve newer session ownership', async () => {
+  const src = readFileSync(new URL('../wuf-src/content/content-youtube.ts', import.meta.url), 'utf8');
+  const code = src.slice(src.indexOf('  let indexedSentences:'), src.indexOf('  let aheadOfTimeWorkerGen'));
+  const sub = {engine: 'openai-compat-online', batchWindowSec: 30, targetLanguage: 'ja'};
+  const rawSegments = Array.from({length: 4}, (_, i) => ({text: 'line ' + i + '.', startMs: i * 1000, endMs: i * 1000 + 900}));
+  const state = {active: true, sessionGen: 1, rawSegments, translatedWindows: new Set(),
+    translatingWindows: new Set(), translatedSentenceKeys: new Set(), displayCues: []};
+  const requests = [];
+  const ctx = vm.createContext({state, hasDisplayCue, heuristicMergeAsr, appendSentenceCues() {},
+    sendWufRuntimeMessage: message => new Promise(resolve => requests.push({resolve, texts: message.request.texts}))});
+  vm.runInContext(transformSync(code + '\nglobalThis.run = translateWindowByIndex;', {loader:'ts'}).code, ctx);
+  const reply = (translations, intentionalEmpty = []) => requests.shift().resolve({ok:true, data:{translations, intentionalEmpty}});
+  for (let mask = 0; mask < 8; mask++) {
+    state.translatedWindows.clear();
+    state.translatedSentenceKeys.clear();
+    const result = ctx.run(0, 1, sub);
+    reply(rawSegments.map((_, i) => mask & (1 << i) ? 'ok' : ''), [3]);
+    assert.equal(await result, mask === 7);
+    assert.equal(state.translatedWindows.has(0), mask === 7);
+    if (mask === 7) continue;
+    const retry = ctx.run(0, 1, sub);
+    assert.deepEqual([...requests[0].texts], rawSegments.slice(0, 3).filter((_, i) => !(mask & (1 << i))).map(s => s.text));
+    reply(requests[0].texts.map(() => 'ok'));
+    assert.equal(await retry, true);
+  }
+  state.translatedWindows.clear();
+  state.translatedSentenceKeys.clear();
+  const old = ctx.run(0, 1, sub);
+  state.sessionGen++;
+  state.translatingWindows.clear();
+  const current = ctx.run(0, 2, sub);
+  reply([]);
+  assert.equal(await old, false);
+  assert.ok(state.translatingWindows.has(0));
+  reply(rawSegments.map(() => 'ok'));
+  assert.equal(await current, true);
+});
+
+test('online window seeks skip expired prefixes without losing overlapping sentences', () => {
+  const src = readFileSync(new URL('../wuf-src/content/content-youtube.ts', import.meta.url), 'utf8');
+  const code = src.slice(src.indexOf('  let indexedSentences:'), src.indexOf('  const translateWindowByIndex ='));
+  const ctx = vm.createContext({});
+  vm.runInContext(transformSync(code + '\nglobalThis.query = sentencesInWindow;', {loader:'ts'}).code, ctx);
+  let reads = 0;
+  const rows = Array.from({length: 20000}, (_, i) => ({
+    get startMs() { reads++; return i * 1000; },
+    endMs: i * 1000 + (i % 37 === 0 ? 8000 : i % 4 * 500),
+  }));
+  for (const start of [0, 19990000, 18000000, 2000000]) {
+    const expected = rows.filter(s => s.startMs < start + 5000 && (s.endMs > start || s.startMs === start));
+    reads = 0;
+    const actual = ctx.query(rows, start, start + 5000);
+    if (start) assert.ok(reads < 80, String(reads));
+    assert.deepEqual([...actual], expected);
+  }
+});
+
+test('prefetch ownership and settings survive every three-generation reply order', async () => {
+  const src = readFileSync(new URL('../wuf-src/content/content-youtube.ts', import.meta.url), 'utf8');
+  const code = src.slice(src.indexOf('  let aheadOfTimeWorker'), src.indexOf('  const deferredWorkerCallbacks:'));
+  const js = transformSync(code + '\nglobalThis.run = triggerAheadOfTimeWorker;', {loader:'ts'}).code;
+  for (const first of [0, 1, 2]) for (const second of [0, 1, 2]) {
+    if (first === second) continue;
+    const state = {active: true, sessionGen: 0, rawSegments: [{}]};
+    const replies = [], applied = [], jobs = [];
+    const ctx = vm.createContext({state,
+      sendWufRuntimeMessage: () => new Promise(resolve => replies.push(resolve)),
+      applySettingsSnapshot: data => applied.push(data.id),
+    });
+    vm.runInContext(js, ctx);
+    for (let gen = 1; gen <= 3; gen++) {
+      state.sessionGen = gen;
+      jobs.push(ctx.run(0));
+      void ctx.run(0);
+      assert.equal(replies.length, gen);
+    }
+    for (const id of [first, second, 3 - first - second]) {
+      replies[id]({ok: true, data: {id, runtimeSettings: {subtitles: {engine: 'google-translate'}}}});
+      await jobs[id];
+      if (!applied.includes(2)) void ctx.run(0);
+      assert.equal(replies.length, 3);
+    }
+    assert.deepEqual(applied, [2]);
+  }
+});
+
+test('concurrent online windows share crossing sentences and retry only failed work', async () => {
+  const src = readFileSync(new URL('../wuf-src/content/content-youtube.ts', import.meta.url), 'utf8');
+  const code = src.slice(src.indexOf('  let indexedSentences:'), src.indexOf('  let aheadOfTimeWorkerGen'));
+  const js = transformSync(code + '\nglobalThis.run = translateWindowByIndex;', {loader:'ts'}).code;
+  const sub = {engine:'openai-compat-online', batchWindowSec:30, targetLanguage:'ja'};
+  for (const first of [0,1]) for (const early of [0,1]) for (const fail of [false,true]) {
+    const rawSegments = [1000,29000,35000].map((startMs,i) => ({startMs, endMs:startMs+2000, text:'Line '+i+'.'}));
+    const state = {active:true, sessionGen:1, rawSegments, translatedWindows:new Set(),
+      translatingWindows:new Set(), translatedSentenceKeys:new Set(), displayCues:[]};
+    const requests = [], rendered = [];
+    const ctx = vm.createContext({state, heuristicMergeAsr, hasDisplayCue,
+      appendSentenceCues: row => rendered.push(row.text),
+      sendWufRuntimeMessage: msg => new Promise(resolve => requests.push({texts:[...msg.request.texts], resolve}))});
+    vm.runInContext(js, ctx);
+    const jobs = [ctx.run(first,1,sub), ctx.run(1-first,1,sub)];
+    assert.deepEqual(requests.flatMap(r => r.texts).sort(), rawSegments.map(s => s.text));
+    for (const i of [early,1-early]) {
+      const {texts,resolve} = requests[i];
+      resolve({ok:true,data:{translations:texts.map(t => fail && t === 'Line 1.' ? '' : 'ok')}});
+      await Promise.resolve();
+    }
+    assert.deepEqual(await Promise.all(jobs), [!fail,!fail]);
+    if (fail) {
+      const retries = [ctx.run(0,1,sub),ctx.run(1,1,sub)];
+      assert.equal(requests.length, 3);
+      assert.deepEqual(requests[2].texts, ['Line 1.']);
+      requests[2].resolve({ok:true,data:{translations:['ok']}});
+      assert.deepEqual(await Promise.all(retries), [true,true]);
+    }
+    assert.deepEqual(rendered.sort(), rawSegments.map(s => s.text));
   }
 });

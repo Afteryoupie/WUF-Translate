@@ -81,7 +81,7 @@ export async function handleRuntimeMessage(
   sender?: chrome.runtime.MessageSender,
 ): Promise<RuntimeResponseMessage> {
   if (!message || typeof message !== 'object' || typeof message.type !== 'string') return handleMessage(message, sender);
-  const key = message && typeof message === 'object' && 'requestId' in message && message.requestId
+  const key = 'requestId' in message && message.requestId
     ? JSON.stringify([sender?.tab?.id, sender?.frameId, sender?.documentId, message.requestId]) : undefined;
   if (message.type === 'wuf:cancel-webpage-request') {
     if (key) webpageRequests.get(key)?.abort();
@@ -90,6 +90,10 @@ export async function handleRuntimeMessage(
   if (!((message.type === 'wuf:translate-text' && message.request.purpose === 'webpage')
     || message.type === 'wuf:wupage-translate') || !key) {
     return handleMessage(message, sender);
+  }
+  // The sender has only one cancellation address for this ID.
+  if (webpageRequests.has(key)) {
+    return { ok: false, error: { code: 'INVALID_MESSAGE', message: 'Webpage request ID already in use' } };
   }
   const controller = new AbortController();
   webpageRequests.set(key, controller);
@@ -107,7 +111,7 @@ export async function handleRuntimeMessage(
     if (error instanceof ProviderError) return { ok: false, error: { code: error.errorCode, message: error.message, retryAfterMs: error.retryAfterMs } };
     throw error;
   }
-  finally { if (webpageRequests.get(key) === controller) webpageRequests.delete(key); }
+  finally { webpageRequests.delete(key); }
 }
 
 async function handleMessage(
@@ -177,22 +181,22 @@ async function handleMessage(
         };
       }
 
-      case 'wuf:probe-watchdog': {
-        const saved = await loadSavedSettings();
-        const baseUrl = message.baseUrl ?? saved.providers.local.baseUrl;
-        const probe = await probeWatchdogEndpoint(baseUrl);
-        return { ok: true, data: probe };
-      }
-
+      case 'wuf:probe-watchdog':
+      case 'wuf:switch-local-model':
       case 'wuf:wake-watchdog': {
         const snapshot = await loadSettingsSnapshot();
-        const baseUrl =
-          message.baseUrl ?? snapshot.runtimeSettings.providers.local.baseUrl;
-        const model =
-          message.model ?? snapshot.runtimeSettings.providers.local.model;
-        await ensureLocalLlamaServer(baseUrl, model, { apiKey: snapshot.apiKeys.local });
-        const probe = await probeWatchdogEndpoint(baseUrl);
-        return { ok: true, data: probe };
+        const local = snapshot.runtimeSettings.providers.local;
+        const baseUrl = message.baseUrl ?? local.baseUrl;
+        const options = baseUrl === local.baseUrl ? { apiKey: snapshot.apiKeys.local } : {};
+        if (message.type === 'wuf:switch-local-model') {
+          const status = await switchLocalModel(baseUrl, message.model, options);
+          const probe = await probeWatchdogEndpoint(baseUrl, options);
+          return { ok: true, data: { status, probe } };
+        }
+        if (message.type === 'wuf:wake-watchdog') {
+          await ensureLocalLlamaServer(baseUrl, message.model ?? local.model, options);
+        }
+        return { ok: true, data: await probeWatchdogEndpoint(baseUrl, options) };
       }
 
       case 'wuf:wupage-translate': {
@@ -219,16 +223,26 @@ async function handleMessage(
             }),
           };
         }
+        const provider = req.engine.startsWith('openai-compat-')
+          ? resolvePresetProvider(saved, secrets, req.purpose, req.engine, req.modelOverride) : undefined;
+        const targetLang = req.targetLanguage || saved.webpage.targetLanguage;
+        const identity = { sourceLang: req.sourceLanguage || 'auto', targetLang, engine: req.engine };
+        // Literal fallback keys must never contain a provider credential.
+        const cacheable = !provider || typeof globalThis.crypto?.subtle?.digest === 'function';
+        const key = {
+          ...identity,
+          model: cacheable ? await computeCacheKey({
+            ...identity,
+            text: JSON.stringify({
+              purpose: req.purpose, provider, context: req.webpageContext,
+              preserve: Boolean(req.preservePlaceholders),
+              opencc: [req.applyOpenCC ?? (saved.openccEnabled && /^zh/i.test(targetLang)),
+                req.openccVariant ?? saved.openccVariant],
+            }),
+          }) : '',
+        };
+        signal?.throwIfAborted();
         if (req.purpose === 'subtitle') {
-          const provider = resolvePresetProvider(saved, secrets, 'subtitle', req.engine, req.modelOverride);
-          const key = {
-            sourceLang: req.sourceLanguage || 'auto', targetLang: req.targetLanguage,
-            engine: req.engine,
-            // A changed endpoint, model or prompt must not reuse old subtitles.
-            model: JSON.stringify([provider.baseUrl, provider.effectiveModel,
-              provider.systemPrompt,
-              req.applyOpenCC ?? saved.openccEnabled, req.openccVariant ?? saved.openccVariant]),
-          };
           let metadata: TranslationResponse = {
             translations: [], engine: req.engine, effectiveModel: '',
           };
@@ -236,7 +250,7 @@ async function handleMessage(
             { texts: req.texts, sourceLanguage: req.sourceLanguage },
             { ...saved, subtitles: { ...saved.subtitles, targetLanguage: req.targetLanguage } },
             async payload => {
-              if (!payload.skipCache && payload.texts.length === 1) {
+              if (cacheable && !payload.skipCache && payload.texts.length === 1) {
                 const cached = await globalCacheManager.get({ ...key, text: payload.texts[0] });
                 if (cached !== null) return { ok: true, result: [cached] };
               }
@@ -247,6 +261,7 @@ async function handleMessage(
               metadata = response;
               return { ok: true, result: response.translations,
                 commitSubtitleCache: async translations => {
+                  if (!cacheable) return;
                   await globalCacheManager.setBatch(translations.flatMap((translatedText, i) =>
                     translatedText?.trim() ? [{ ...key, text: payload.texts[i], translatedText }] : [],
                   ));
@@ -269,24 +284,9 @@ async function handleMessage(
             intentionalEmpty: checked.intentionalEmpty,
           } };
         }
-        // Page cache identity must reflect the effective provider, not only the
-        // engine name or an optional model override. Keep subtitle behavior.
-        const pageProvider = req.purpose === 'webpage' && req.engine !== 'google-translate'
-          ? resolvePresetProvider(saved, secrets, 'webpage', req.engine, req.modelOverride) : undefined;
-        const cacheModel = req.purpose === 'webpage' ? await computeCacheKey({
-          engine: req.engine, targetLang: req.targetLanguage,
-          text: JSON.stringify({ version: 3, protocol: req.preservePlaceholders ? 'wupage-1.5.5' : 'wuf', provider: pageProvider ? { ...pageProvider, apiKey: undefined } : 'google',
-            context: req.webpageContext, opencc: [req.applyOpenCC ?? saved.openccEnabled, req.openccVariant ?? saved.openccVariant] }),
-        }) : req.modelOverride;
-        // Fast-path single text cache lookup
-        if (req.texts.length === 1 && req.texts[0].trim()) {
-          const cached = await globalCacheManager.get({
-            text: req.texts[0],
-            sourceLang: 'auto',
-            targetLang: req.targetLanguage,
-            engine: req.engine,
-            model: cacheModel,
-          });
+        if (cacheable && req.texts.length === 1 && req.texts[0].trim()) {
+          const cached = await globalCacheManager.get({ ...key, text: req.texts[0] });
+          signal?.throwIfAborted();
           if (cached !== null) {
             return {
               ok: true,
@@ -307,25 +307,11 @@ async function handleMessage(
         );
         signal?.throwIfAborted();
 
-        // Populate cache asynchronously
-        if (response.translations.length === req.texts.length) {
-          const cacheEntries = [];
-          for (let i = 0; i < req.texts.length; i++) {
-            const tr = response.translations[i];
-            if (tr && tr.trim() && tr !== req.texts[i]) {
-              cacheEntries.push({
-                text: req.texts[i],
-                translatedText: tr,
-                sourceLang: 'auto',
-                targetLang: req.targetLanguage,
-                engine: req.engine,
-                model: req.purpose === 'webpage' ? cacheModel : response.effectiveModel || req.modelOverride,
-              });
-            }
-          }
-          if (cacheEntries.length > 0) {
-            void globalCacheManager.setBatch(cacheEntries);
-          }
+        if (cacheable && response.translations.length === req.texts.length) {
+          const entries = response.translations.flatMap((translatedText, i) =>
+            translatedText?.trim() && translatedText !== req.texts[i]
+              ? [{ ...key, text: req.texts[i], translatedText }] : []);
+          if (entries.length) void globalCacheManager.setBatch(entries);
         }
 
         return { ok: true, data: response };
@@ -363,15 +349,6 @@ async function handleMessage(
             model: snapshot.subtitleProvider.effectiveModel,
           },
         };
-      }
-
-      case 'wuf:switch-local-model': {
-        const snapshot = await loadSettingsSnapshot();
-        const baseUrl =
-          message.baseUrl ?? snapshot.runtimeSettings.providers.local.baseUrl;
-        const res = await switchLocalModel(baseUrl, message.model);
-        const probe = await probeWatchdogEndpoint(baseUrl);
-        return { ok: true, data: { status: res, probe } };
       }
 
       case 'wuf:set-page-translated': {

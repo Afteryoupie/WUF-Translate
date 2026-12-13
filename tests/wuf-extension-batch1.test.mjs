@@ -429,30 +429,25 @@ test('Options HTML and controller implement a 6-tab layout separating Webpage an
     assert.equal(panels[0].hidden, true);
     assert.equal(savedStore.get(WUF_OPTIONS_TAB_STORAGE_KEY), 'webpage');
 
-    // Keyboard ArrowRight advances from 'webpage' (index 1) to 'youtube' (index 2)
-    const rightEvent = Object.assign(new Event('keydown'), { key: 'ArrowRight' });
-    buttons[1].dispatchEvent(rightEvent);
-    assert.equal(controller.getActiveTab(), 'youtube');
-    assert.equal(panels[2].hidden, false);
-    assert.equal(buttons[2].focused, true);
-
-    // Vertical sidebar navigation must follow the same roving-focus contract.
-    buttons[2].dispatchEvent(Object.assign(new Event('keydown'), { key: 'ArrowDown' }));
-    assert.equal(controller.getActiveTab(), 'local');
-    assert.equal(buttons[3].focused, true);
-    buttons[3].dispatchEvent(Object.assign(new Event('keydown'), { key: 'ArrowUp' }));
-    assert.equal(controller.getActiveTab(), 'youtube');
-
-    // Click 'online' tab (index 4)
-    buttons[4].dispatchEvent(new Event('click'));
-    assert.equal(controller.getActiveTab(), 'online');
-    assert.equal(panels[4].hidden, false);
-
-    // Keyboard Home returns to 'general' (index 0)
-    const homeEvent = Object.assign(new Event('keydown'), { key: 'Home' });
-    buttons[4].dispatchEvent(homeEvent);
-    assert.equal(controller.getActiveTab(), 'general');
-    assert.equal(panels[0].hidden, false);
+    const count = buttons.length;
+    for (let i = 0; i < count; i++) {
+      const next = (i + 1) % count, previous = (i + count - 1) % count;
+      const targets = { ArrowRight: next, ArrowDown: next, ArrowLeft: previous, ArrowUp: previous,
+        Home: 0, End: count - 1 };
+      for (const [key, target] of Object.entries(targets)) {
+        buttons[i].dispatchEvent(new Event('click'));
+        buttons.forEach(button => { button.focused = false; });
+        buttons[i].dispatchEvent(Object.assign(new Event('keydown'), { key }));
+        assert.equal(controller.getActiveTab(), OPTIONS_TABS[target]);
+        assert.equal(savedStore.get(WUF_OPTIONS_TAB_STORAGE_KEY), OPTIONS_TABS[target]);
+        buttons.forEach((button, j) => {
+          assert.equal(button.focused, j === target);
+          assert.equal(button.tabIndex, j === target ? 0 : -1);
+          assert.equal(button.getAttribute('aria-selected'), String(j === target));
+          assert.equal(panels[j].hidden, j !== target);
+        });
+      }
+    }
   } finally {
     globalThis.localStorage = prevStorage;
   }

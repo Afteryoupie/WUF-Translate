@@ -11,11 +11,6 @@ import type {
   WufSettings,
 } from '../types.ts';
 import { applyI18nToDom, resolveUiLocale, t, type WufI18nKey } from '../i18n/index.ts';
-import {
-  fetchLocalModelEntries,
-  resolveSavedModelId,
-  type LocalModelEntry,
-} from '../lib/watchdog-client.ts';
 import { bindLocalModelPicker, type PickerControlLike } from '../lib/local-model-picker.ts';
 import { sendWufRuntimeMessage } from '../lib/runtime-client.ts';
 import { applyThemeMode } from '../ui/theme-init.ts';
@@ -129,34 +124,21 @@ export function bindOptionsTabs(
     }
   };
 
-  for (const btn of buttons) {
-    btn.addEventListener('click', () => {
-      const target = btn.getAttribute('data-wuf-tab');
-      if (isValidOptionsTab(target)) {
-        switchTab(target, false);
-      }
-    });
-
-    btn.addEventListener('keydown', (event: KeyboardEvent) => {
-      const idx = buttons.indexOf(btn);
-      if (idx === -1) return;
-      let nextIdx: number | null = null;
-      if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
-        nextIdx = (idx + 1) % buttons.length;
-      } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
-        nextIdx = (idx - 1 + buttons.length) % buttons.length;
-      } else if (event.key === 'Home') {
-        nextIdx = 0;
-      } else if (event.key === 'End') {
-        nextIdx = buttons.length - 1;
-      }
-      if (nextIdx !== null) {
-        event.preventDefault();
-        const target = buttons[nextIdx]?.getAttribute('data-wuf-tab');
-        if (isValidOptionsTab(target)) {
-          switchTab(target, true);
-        }
-      }
+  const count = buttons.length;
+  for (const [i, btn] of buttons.entries()) {
+    const activate = (index: number, focus: boolean) => {
+      const id = buttons[index].getAttribute('data-wuf-tab');
+      if (isValidOptionsTab(id)) switchTab(id, focus);
+    };
+    const next = (i + 1) % count, previous = (i + count - 1) % count;
+    const targets: Record<string, number> = {
+      ArrowRight: next, ArrowDown: next, ArrowLeft: previous, ArrowUp: previous, Home: 0, End: count - 1,
+    };
+    btn.addEventListener('click', () => activate(i, false));
+    btn.addEventListener('keydown', event => {
+      if (!Object.hasOwn(targets, event.key)) return;
+      event.preventDefault();
+      activate(targets[event.key], true);
     });
   }
 
@@ -254,85 +236,33 @@ export async function initOptionsPage(): Promise<void> {
   const dataFeedback = document.getElementById('wuf-data-feedback') as HTMLElement;
   const saveStatusPill = document.getElementById('wuf-save-status') as HTMLElement;
 
-  const updateLocalPicker = bindLocalModelPicker({
-    baseUrl: localBaseUrl as unknown as PickerControlLike,
-    input: localModelInput as unknown as PickerControlLike,
-    select: localModelSelect as unknown as PickerControlLike,
-    refresh: localModelRefresh as unknown as PickerControlLike,
-    clear: localModelClear as unknown as PickerControlLike,
-    status: localModelStatus as unknown as PickerControlLike,
-    apiKey: localApiKey as unknown as PickerControlLike,
+  const picker = {
+    baseUrl: localBaseUrl,
+    apiKey: localApiKey,
     t: (key: string) => t(currentLocale, key as WufI18nKey),
+  };
+  const updateLocalPicker = bindLocalModelPicker({
+    ...picker,
+    input: localModelInput,
+    select: localModelSelect as unknown as PickerControlLike,
+    refresh: localModelRefresh,
+    clear: localModelClear,
+    status: localModelStatus,
     getProviderType: () => 'local',
   });
-
-  const bindOverridePicker = (
-    engine: HTMLSelectElement,
-    input: HTMLInputElement,
-    select: HTMLSelectElement,
-  ): (() => Promise<void>) => {
-    let token = 0;
-    let syncingInput = false;
-    const update = async (): Promise<void> => {
-      const current = ++token;
-      if (engine.value !== 'openai-compat-local') {
-        input.hidden = false;
-        select.hidden = true;
-        return;
-      }
-      let models: LocalModelEntry[] = [];
-      try {
-        models = await fetchLocalModelEntries(localBaseUrl.value.trim(), localApiKey.value.trim());
-      } catch {
-        // offline: keep saved value selectable
-      }
-      if (current !== token || engine.value !== 'openai-compat-local') return;
-      const rawSaved = input.value.trim();
-      const { resolved: saved, normalizedFromAlias } = resolveSavedModelId(rawSaved, models);
-      const entries: LocalModelEntry[] = [
-        { id: '', name: t(currentLocale, 'options.localModel.serverDefault' as WufI18nKey) },
-        ...models,
-      ];
-      if (saved && !entries.some((m) => m.id === saved)) {
-        entries.push({ id: saved, name: saved });
-      }
-      select.replaceChildren(...entries.map((m) => new Option(m.name || m.id, m.id)));
-      select.value = saved;
-      if (normalizedFromAlias && saved !== rawSaved) {
-        input.value = saved;
-        syncingInput = true;
-        try {
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-        } finally {
-          syncingInput = false;
-        }
-      }
-      input.hidden = true;
-      select.hidden = false;
-    };
-    select.addEventListener('change', () => {
-      token++;
-      input.value = select.value;
-      syncingInput = true;
-      try {
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      } finally {
-        syncingInput = false;
-      }
-    });
-    input.addEventListener('input', () => {
-      if (!syncingInput) {
-        token++;
-      }
+  const bindOverride = (engine: HTMLSelectElement, input: HTMLInputElement) => {
+    const update = bindLocalModelPicker({
+      ...picker, input,
+      select: getSelect(input.id + '-select') as unknown as PickerControlLike,
+      getProviderType: () => engine.value === 'openai-compat-local' ? 'local' : 'online',
     });
     engine.addEventListener('change', () => void update());
-    localBaseUrl.addEventListener('change', () => void update());
     return update;
   };
-  const updateWebpageOverride = bindOverridePicker(
-    webpageEngine, webpageModelOverride, getSelect('wuf-webpage-model-override-select'));
-  const updateSubtitleOverride = bindOverridePicker(
-    subtitleEngine, subtitleModelOverride, getSelect('wuf-subtitle-model-override-select'));
+  const updateWebpageOverride = bindOverride(webpageEngine, webpageModelOverride);
+  const updateSubtitleOverride = bindOverride(subtitleEngine, subtitleModelOverride);
+  const updatePickers = () => Promise.all([updateLocalPicker(), updateWebpageOverride(), updateSubtitleOverride()]);
+
   const hydrateControls = async (snapshot: SettingsSnapshotPayload) => {
     isHydrating = true;
     try {
@@ -410,8 +340,7 @@ export async function initOptionsPage(): Promise<void> {
     } finally {
       isHydrating = false;
     }
-    await updateLocalPicker();
-      await Promise.all([updateWebpageOverride(), updateSubtitleOverride()]);
+    await updatePickers();
   };
 
   const collectAndAutoSave = async () => {
@@ -681,8 +610,7 @@ export async function initOptionsPage(): Promise<void> {
     webpageEngine.value = 'openai-compat-local';
     subtitleEngine.value = 'openai-compat-local';
     await collectAndAutoSave();
-    await updateLocalPicker();
-    await Promise.all([updateWebpageOverride(), updateSubtitleOverride()]);
+    await updatePickers();
   });
 
   const runModelTest = async (

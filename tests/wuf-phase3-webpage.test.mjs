@@ -698,3 +698,160 @@ test('YouTube Shorts engagement panel excludes header H2 and translates dynamica
     globalThis.MutationObserver = prevMutationObserver;
   }
 });
+
+test('duplicate comments share translation within one run and retain independent DOM ownership', async () => {
+  const { WufDomTranslator } = await import('../dist/wuf/index.js');
+  for (const size of [1, 3, 10]) for (const webConcurrency of [1, 3, NaN]) {
+    const nodes = Array.from({length: 12}, (_, i) => new MockElement('P', 'Line ' + i % 3));
+    const calls = [];
+    const translator = new WufDomTranslator({
+      root: { querySelectorAll: () => nodes }, doc: new MockDocument(),
+      getConfig: async () => ({ engine: 'google-translate', targetLanguage: 'ja', displayMode: 'bilingual',
+        batchConfig: { webConcurrency, webBatchUnits: size, firstBatchUnits: size, firstBatchChars: 500, webBatchChars: 500 } }),
+      translateBatch: async texts => {
+        calls.push(...texts);
+        nodes[3].isConnected = false;
+        nodes[7].textContent = 'Updated';
+        return texts.map(text => '訳' + text);
+      },
+    });
+    await translator.handleTranslatePreset();
+    assert.deepEqual(calls, ['Line 0', 'Line 1', 'Line 2']);
+    assert.equal(translator.completedUnits, 10);
+    assert.equal(translator.totalUnits, 10);
+    nodes.forEach((node, i) => assert.equal(node.hasAttribute('data-wuf-translated'), i !== 3 && i !== 7));
+  }
+});
+
+test('a changed model never reuses an old comment translation', async () => {
+  const { WufDomTranslator } = await import('../dist/wuf/index.js');
+  const nodes = [new MockElement('P', 'Comment')];
+  let model = 'A';
+  const translator = new WufDomTranslator({
+    root: { querySelectorAll: () => nodes }, doc: new MockDocument(),
+    getConfig: async () => ({ engine: 'openai-compat-local', modelOverride: model,
+      targetLanguage: 'ja', displayMode: 'bilingual',
+      batchConfig: { webConcurrency: 1, webBatchUnits: 1, firstBatchUnits: 1, firstBatchChars: 500, webBatchChars: 500 } }),
+    translateBatch: async () => ['訳' + model],
+  });
+  await translator.handleTranslatePreset();
+  model = 'B';
+  nodes.push(new MockElement('P', 'Comment'));
+  await translator.handleTranslatePreset({ translateOnly: true, incremental: true });
+  assert.equal(nodes[1].querySelector('.wuf-bilingual-translation').textContent, '訳B');
+});
+
+test('malformed translation batches cannot partially apply or count progress', async () => {
+  const { WufDomTranslator } = await import('../dist/wuf/index.js');
+  for (const result of [['ok', 'ok', 'extra'], ['ok'], ['ok', ' '], new Array(2)]) {
+    const nodes = ['Alpha', 'Beta'].map(text => new MockElement('P', text));
+    const translator = new WufDomTranslator({
+      root: { querySelectorAll: () => nodes }, doc: new MockDocument(),
+      getConfig: async () => ({ engine: 'google-translate', targetLanguage: 'ja', displayMode: 'bilingual',
+        batchConfig: { webConcurrency: 1, webBatchUnits: 2, firstBatchUnits: 2, firstBatchChars: 500, webBatchChars: 500 } }),
+      translateBatch: async () => result,
+    });
+    await assert.rejects(translator.handleTranslatePreset(), /空白或不完整/);
+    assert.equal(translator.completedUnits, 0);
+    assert.ok(nodes.every(node => !node.hasAttribute('data-wuf-translated')));
+  }
+});
+
+test('incremental retries count each failed comment once and ignore failed title mounts', async () => {
+  const { WufDomTranslator } = await import('../dist/wuf/index.js');
+  for (const failures of [1, 2, 3]) {
+    const title = new MockElement('H1', 'Title');
+    title.matches = () => true;
+    title.insertAdjacentElement = () => null;
+    const nodes = [title, new MockElement('P', 'First'), new MockElement('P', 'Retry')];
+    let remaining = failures;
+    const tr = new WufDomTranslator({
+      root: { querySelectorAll: () => nodes }, doc: new MockDocument(),
+      getConfig: async () => ({ engine: 'google-translate', targetLanguage: 'ja', displayMode: 'bilingual',
+        batchConfig: { webConcurrency: 1, webBatchUnits: 1, firstBatchUnits: 1, firstBatchChars: 500, webBatchChars: 500 } }),
+      translateBatch: async ([text]) => [text === 'Retry' && remaining-- > 0 ? '' : '訳'],
+    });
+    for (let i = 0; i < failures; i++) {
+      await assert.rejects(tr.handleTranslatePreset({ incremental: i > 0, translateOnly: true }), /空白或不完整/);
+      assert.deepEqual([tr.completedUnits, tr.totalUnits], [1, 2]);
+    }
+    await tr.handleTranslatePreset({ incremental: true, translateOnly: true });
+    assert.deepEqual([tr.completedUnits, tr.totalUnits], [2, 2]);
+  }
+});
+
+test('incremental checks skip layout of unchanged translated comments and detect replacements', async () => {
+  const { WufDomTranslator } = await import('../dist/wuf/index.js');
+  for (const count of [1, 16, 128]) {
+    let layouts = 0;
+    const nodes = Array.from({ length: count }, (_, i) => {
+      const el = new MockElement('P', 'Comment ' + i);
+      el.getClientRects = () => { layouts++; return [{}]; };
+      return el;
+    });
+    const requests = [];
+    const tr = new WufDomTranslator({
+      root: { querySelectorAll: () => nodes }, doc: new MockDocument(),
+      getConfig: async () => ({ engine: 'google-translate', targetLanguage: 'ja', displayMode: 'bilingual',
+        batchConfig: { webConcurrency: 1, webBatchUnits: 10, firstBatchUnits: 10, firstBatchChars: 500, webBatchChars: 500 } }),
+      translateBatch: async texts => { requests.push(...texts); return texts.map(text => '訳' + text); },
+    });
+    await tr.handleTranslatePreset();
+    layouts = 0;
+    const incremental = { incremental: true, translateOnly: true };
+    await tr.handleTranslatePreset(incremental);
+    assert.equal(layouts, 0);
+    nodes[count-1].textContent = 'Replacement';
+    await tr.handleTranslatePreset(incremental);
+    assert.equal(layouts, 1);
+    assert.deepEqual(requests.slice(count), ['Replacement']);
+  }
+});
+
+test('comment metadata, hidden copies and recommendations never enter the prose queue', async () => {
+  const { collectTranslatableUnits } = await import('../dist/wuf/index.js');
+  for (const renderer of ['ytd-comment-renderer', 'ytd-comment-view-model']) {
+    for (const id of ['content-text', 'author-text', 'published-time-text']) {
+      for (const visible of [true, false]) for (const secondary of [true, false]) {
+        const el = new MockElement('YT-ATTRIBUTED-STRING', 'Public comment');
+        el.id = id;
+        el.getClientRects = () => visible ? [{}] : [];
+        el.closest = selector => selector.includes(renderer) || (secondary && selector.includes('#secondary')) ? el : null;
+        const root = { querySelectorAll: selector => selector.includes(renderer + ' #content-text') ? [el] : [] };
+        assert.deepEqual(collectTranslatableUnits(root).map(u => u.sourceText),
+          visible && !secondary && id === 'content-text' ? ['Public comment'] : []);
+      }
+    }
+  }
+});
+
+test('standalone code markers never swallow adjacent wrapped links in any order', () => {
+  const doc = new MockDocument();
+  for (let mask = 0; mask < 16; mask++) {
+    const tags = new Map(), parts = [];
+    for (let i = 0; i < 4; i++) {
+      const link = mask & (1 << i);
+      const node = new MockElement(link ? 'A' : 'CODE', 'original' + i);
+      const marker = `<<<WUF_TAG_${i}>>>`;
+      if (link) {
+        node.setAttribute('href', '/guide/' + i);
+        node.appendChild(new MockElement('STRONG')).appendChild(new MockElement('EM', 'original' + i));
+      }
+      tags.set(marker, node);
+      parts.push(link ? marker + '譯' + i + `<<<WUF_END_${i}>>>` : marker);
+    }
+    for (const order of [[0,1,2,3],[3,2,1,0],[2,0,3,1]]) {
+      const root = new MockElement('P');
+      mountRestoredNodes(root, order.map(i => parts[i]).join(' / '), tags, doc);
+      assert.equal(root.children.length, 4);
+      order.forEach((i, pos) => {
+        const node = root.children[pos];
+        if (mask & (1 << i)) {
+          assert.equal(node.getAttribute('href'), '/guide/' + i);
+          assert.equal(node.firstChild.firstChild.textContent, '譯' + i);
+        } else assert.equal(node.textContent, 'original' + i);
+        if (pos) assert.equal(root.childNodes[pos * 2 - 1].textContent, ' / ');
+      });
+    }
+  }
+});

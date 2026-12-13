@@ -348,71 +348,48 @@ export function heuristicMergeAsr(
   if (!Array.isArray(rawSegments) || rawSegments.length === 0) return [];
   const isCjk = /^(ja|zh)/i.test(sourceLanguage);
   const joinSep = isCjk ? '' : ' ';
-  const maxWords = 30;
-
   const sentences: MergedAsrSentence[] = [];
-  let currentSegs: AsrRawSegment[] = [];
-  let currentWords = 0;
+  let segments: AsrRawSegment[] = [];
+  let words: string[] = [];
+  let wordCount = 0;
+  let latestEnd = -Infinity;
 
-  const countWords = (text: string): number => {
-    const trimmed = text.trim();
-    if (!trimmed) return 0;
-    if (isCjk) return Math.ceil(trimmed.length / 2);
-    return trimmed.split(/\s+/).length;
-  };
-
-  const flush = (nextStartMs?: number) => {
-    if (currentSegs.length === 0) return;
-    const first = currentSegs[0];
-    const last = currentSegs[currentSegs.length - 1];
-    const computedEnd =
-      nextStartMs !== undefined
-        ? nextStartMs
-        : last.endMs !== undefined && last.endMs > last.startMs
-          ? last.endMs
-          : last.startMs + fallbackTailMs;
+  const flush = (nextStart?: number) => {
+    if (!segments.length) return;
+    const startMs = segments[0].startMs;
+    const last = segments[segments.length - 1];
+    const tail = last.endMs !== undefined && last.endMs > last.startMs
+      ? latestEnd : Math.max(latestEnd, last.startMs + fallbackTailMs);
     sentences.push({
-      text: currentSegs.map(s => s.text.trim()).filter(Boolean).join(joinSep),
-      startMs: first.startMs,
-      endMs: Math.max(first.startMs + 200, computedEnd),
-      sourceSegs: [...currentSegs],
+      text: words.join(joinSep), startMs,
+      endMs: Math.max(startMs + 200, nextStart ?? tail),
+      sourceSegs: segments,
     });
-    currentSegs = [];
-    currentWords = 0;
+    segments = [];
+    words = [];
+    wordCount = 0;
+    latestEnd = -Infinity;
   };
 
-  for (let i = 0; i < rawSegments.length; i++) {
-    const seg = rawSegments[i];
-    const segWords = countWords(seg.text);
-
-    if (currentSegs.length === 0) {
-      currentSegs.push(seg);
-      currentWords = segWords;
-      continue;
+  for (const seg of rawSegments) {
+    const text = seg.text.trim();
+    if (!text) continue;
+    const size = isCjk ? Math.ceil(text.length / 2) : text.split(/\s+/).length;
+    if (segments.length) {
+      const prev = segments[segments.length - 1];
+      const prevText = words[words.length - 1];
+      const covered = latestEnd > prev.startMs;
+      const gap = seg.startMs - (covered ? latestEnd : prev.startMs);
+      const longSilence = gap >= (covered ? 2500 : 4000);
+      const terminated = SENTENCE_TERMINATOR_RE.test(prevText) && !ABBREVIATION_END_RE.test(prevText);
+      if (wordCount + size > 30 || terminated || gap >= (covered ? 2500 : 1200)) {
+        flush(longSilence ? undefined : seg.startMs);
+      }
     }
-
-    const prev = currentSegs[currentSegs.length - 1];
-    const prevText = prev.text.trim();
-    const onsetGap = seg.startMs - prev.startMs;
-    const hasExplicitEnd = typeof prev.endMs === 'number' && prev.endMs > prev.startMs;
-    const silenceGap = hasExplicitEnd ? seg.startMs - prev.endMs! : onsetGap;
-
-    const wouldExceedWordCap = currentWords + segWords > maxWords;
-    const isLongSilence = hasExplicitEnd ? silenceGap >= 2500 : onsetGap >= 4000;
-    const isLocalGapBreak = !hasExplicitEnd && onsetGap >= 1200;
-    const endsWithPunct =
-      SENTENCE_TERMINATOR_RE.test(prevText) && !ABBREVIATION_END_RE.test(prevText);
-
-    let shouldBreak = false;
-    if (wouldExceedWordCap || isLongSilence || endsWithPunct || isLocalGapBreak) {
-      shouldBreak = true;
-    }
-
-    if (shouldBreak) {
-      flush(isLongSilence ? undefined : seg.startMs);
-    }
-    currentSegs.push(seg);
-    currentWords += segWords;
+    segments.push(seg);
+    words.push(text);
+    wordCount += size;
+    if (seg.endMs !== undefined && seg.endMs > seg.startMs) latestEnd = Math.max(latestEnd, seg.endMs);
   }
 
   flush();
@@ -576,28 +553,7 @@ export interface SplitCuePiece {
   text: string;
 }
 
-function isProtectedWordBoundary(text: string, index: number): boolean {
-  if (index <= 0 || index >= text.length) return false;
-  const prevCode = text.charCodeAt(index - 1);
-  const nextCode = text.charCodeAt(index);
-  // Surrogate pair protection (emoji)
-  if (prevCode >= 0xd800 && prevCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
-    return true;
-  }
-  const prevChar = text[index - 1];
-  const nextChar = text[index];
-  // ASCII word / model identifier protection
-  if (/[A-Za-z0-9_-]/.test(prevChar) && /[A-Za-z0-9_-]/.test(nextChar)) {
-    return true;
-  }
-  return false;
-}
-
-/**
- * Splits a long translated subtitle cue into readable sequential pieces (<= 24 chars)
- * along natural punctuation/whitespace boundaries while protecting English words,
- * model IDs, emoji surrogate pairs, and enforcing >= 1200ms per piece.
- */
+/** Duration and grapheme safety take priority over the preferred character limit. */
 export function splitLongSubtitleCue(
   startMs: number,
   endMs: number,
@@ -608,7 +564,7 @@ export function splitLongSubtitleCue(
 ): SplitCuePiece[] {
   const clean = String(text || '').trim();
   const totalDuration = endMs - startMs;
-  if (!clean || clean.length <= maxChars || totalDuration < minPieceMs * 2) {
+  if (!clean || !(maxChars >= 1) || !(minPieceMs > 0) || clean.length <= maxChars || totalDuration < minPieceMs * 2) {
     return [{ startMs, endMs, text: clean }];
   }
 
@@ -616,50 +572,32 @@ export function splitLongSubtitleCue(
   const minByLength = Math.ceil(clean.length / maxChars);
   const targetPieces = Math.min(maxByDuration, Math.max(2, minByLength));
 
-  if (targetPieces <= 1) {
-    return [{ startMs, endMs, text: clean }];
-  }
-
-  // DP / greedy natural boundary partition into `targetPieces` pieces (or minimum valid pieces)
-  const piecesText = partitionCueText(clean, targetPieces, maxChars);
-  if (piecesText.length <= 1) {
-    return [{ startMs, endMs, text: clean }];
-  }
-
+  const piecesText = partitionCueText(clean, targetPieces, maxChars, maxByDuration);
   const pieceCount = piecesText.length;
-  const totalWeight = piecesText.reduce(
-    (sum, p) => sum + Math.max(1, p.replace(/\s+/g, '').length),
-    0,
-  );
+  if (pieceCount === 1) return [{ startMs, endMs, text: clean }];
+  const weights = piecesText.map(piece => piece.replace(/\s+/g, '').length);
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
   const validOnsets = (Array.isArray(segStarts) ? segStarts : [])
     .filter(ms => Number.isFinite(ms) && ms > startMs && ms < endMs)
     .sort((a, b) => a - b);
 
   const boundaries: number[] = [startMs];
-  let cumulativeWeight = 0;
+  let cumulativeWeight = 0, onsetIndex = 0;
 
   for (let i = 1; i < pieceCount; i++) {
-    cumulativeWeight += Math.max(1, piecesText[i - 1].replace(/\s+/g, '').length);
+    cumulativeWeight += weights[i - 1];
     const idealMs = Math.round(
       startMs + (totalDuration * cumulativeWeight) / totalWeight,
     );
     const minAllowed = boundaries[i - 1] + minPieceMs;
     const maxAllowed = endMs - (pieceCount - i) * minPieceMs;
 
-    let chosen = idealMs;
-    // Snap to closest valid onset if within reasonable range and bounds
-    for (const onset of validOnsets) {
-      if (
-        onset >= minAllowed &&
-        onset <= maxAllowed &&
-        Math.abs(onset - idealMs) <= 1200
-      ) {
-        chosen = onset;
-        break;
-      }
-    }
-    chosen = Math.max(minAllowed, Math.min(maxAllowed, chosen));
-    boundaries.push(chosen);
+    // Both lower bounds increase, so discarded onsets cannot qualify later.
+    const lower = Math.max(minAllowed, idealMs - 1200);
+    while (validOnsets[onsetIndex] < lower) onsetIndex++;
+    const onset = validOnsets[onsetIndex];
+    boundaries.push(onset <= Math.min(maxAllowed, idealMs + 1200)
+      ? onset : Math.max(minAllowed, Math.min(maxAllowed, idealMs)));
   }
   boundaries.push(endMs);
 
@@ -674,8 +612,14 @@ function partitionCueText(
   text: string,
   desiredPieces: number,
   maxChars: number,
+  maxPieces: number,
 ): string[] {
   const n = text.length;
+  const boundaries = /[^\x20-\x7e\u4e00-\u9fff]/u.test(text)
+    ? new Set(Array.from(new Intl.Segmenter().segment(text), part => part.index)) : null;
+  const word = /[A-Za-z0-9_-]/;
+  const punctuation = /[，。！？、；：,.!?;:]/;
+  const maxBonus = punctuation.test(text) ? 30 : /\s/.test(text) ? 22 : 0;
   const minTailChars = Math.min(6, Math.floor(n / desiredPieces));
 
   const tryPartition = (pieces: number, enforceMaxChars: boolean): string[] | null => {
@@ -696,25 +640,22 @@ function partitionCueText(
       let bestPos = -1;
       let bestScore = -Infinity;
 
-      for (let pos = minCut; pos <= maxCut; pos++) {
-        if (isProtectedWordBoundary(text, pos)) continue;
-        let score = -Math.abs(pos - (cursor + idealLen));
-        const prevChar = text[pos - 1];
-        const currChar = text[pos];
-        if (/[，。！？、；：,.!?;:]/.test(prevChar)) {
-          score += 30;
-        } else if (/\s/.test(currChar) || /\s/.test(prevChar)) {
-          score += 22;
-        }
-        const pieceCandidate = text.slice(cursor, pos).trim();
-        if (pieceCandidate.length < minTailChars) continue;
-        if (enforceMaxChars && pieceCandidate.length > maxChars) continue;
-        if (score > bestScore) {
+      const ideal = cursor + idealLen;
+      // No punctuation bonus exceeds 30. Visit nearer cuts first and keep the earliest tie.
+      const radius = Math.max(ideal - minCut, maxCut - ideal);
+      for (let d = 0; d <= radius && maxBonus - d >= bestScore; d++) {
+        for (const pos of d ? [ideal - d, ideal + d] : [ideal]) {
+          if (pos < minCut || pos > maxCut || (boundaries && !boundaries.has(pos))) continue;
+          const prev = text[pos - 1], next = text[pos];
+          if (word.test(prev) && word.test(next)) continue;
+          const bonus = punctuation.test(prev) ? 30 : /\s/.test(next) || /\s/.test(prev) ? 22 : 0;
+          const score = bonus - d;
+          if (score < bestScore || (score === bestScore && pos >= bestPos)) continue;
+          if (text.slice(cursor, pos).trim().length < minTailChars) continue;
           bestScore = score;
           bestPos = pos;
         }
       }
-
       if (bestPos === -1) return null;
       const piece = text.slice(cursor, bestPos).trim();
       result.push(piece);
@@ -731,7 +672,7 @@ function partitionCueText(
 
   return (
     tryPartition(desiredPieces, true) ||
-    tryPartition(desiredPieces + 1, true) ||
+    (desiredPieces < maxPieces && tryPartition(desiredPieces + 1, true)) ||
     tryPartition(desiredPieces, false) ||
     [text]
   );
@@ -743,84 +684,53 @@ export interface YouTubeTimedTextEvent {
   segs?: Array<{ utf8?: string; tOffsetMs?: number }>;
 }
 
-export function parseYouTubeTimedTextJson3(data: {
-  events?: YouTubeTimedTextEvent[];
-}): AsrRawSegment[] {
-  if (!data || !Array.isArray(data.events)) return [];
+function appendCaption(out: AsrRawSegment[], raw: string, startMs: number, duration?: number, fallback?: number) {
+  if (!(startMs >= 0 && startMs <= Number.MAX_SAFE_INTEGER)) return;
+  const text = stripSpeakerPrefix(raw.replace(/\n+/g, ' '));
+  if (!text) return;
+  const end = startMs + (duration ?? 0);
+  const endMs = end > startMs && end <= Number.MAX_SAFE_INTEGER ? end
+    : fallback && startMs <= Number.MAX_SAFE_INTEGER - fallback ? startMs + fallback : undefined;
+  out.push({ text, normText: text.toLowerCase(), startMs, ...(endMs !== undefined ? { endMs } : {}) });
+}
+
+export function parseYouTubeTimedTextJson3(data: { events?: YouTubeTimedTextEvent[] }): AsrRawSegment[] {
+  if (!Array.isArray(data?.events)) return [];
   const out: AsrRawSegment[] = [];
   for (const ev of data.events) {
-    if (typeof ev.tStartMs !== 'number' || !Array.isArray(ev.segs)) continue;
-    const rawText = ev.segs
-      .map(s => s.utf8 || '')
-      .join('')
-      .replace(/\n+/g, ' ');
-    const text = stripSpeakerPrefix(rawText);
-    if (!text) continue;
-    const startMs = ev.tStartMs;
-    const endMs =
-      typeof ev.dDurationMs === 'number' && ev.dDurationMs > 0
-        ? startMs + ev.dDurationMs
-        : undefined;
-    out.push({
-      text,
-      normText: text.toLowerCase(),
-      startMs,
-      ...(endMs !== undefined ? { endMs } : {}),
-    });
+    if (typeof ev?.tStartMs !== 'number' || !Array.isArray(ev.segs)) continue;
+    const raw = ev.segs.map(s => typeof s?.utf8 === 'string' ? s.utf8 : '').join('');
+    appendCaption(out, raw, ev.tStartMs, typeof ev.dDurationMs === 'number' ? ev.dDurationMs : undefined);
   }
   return out.sort((a, b) => a.startMs - b.startMs);
+}
+
+const xmlEntities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+
+function decodeEntity(entity: string, name: string): string {
+  if (name[0] !== '#') return xmlEntities[name];
+  const code = Number(name[1] === 'x' ? '0' + name.slice(1) : name.slice(1));
+  return code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : entity;
 }
 
 export function parseYouTubeTimedTextXml(xmlText: string): AsrRawSegment[] {
   if (!xmlText || typeof xmlText !== 'string') return [];
   const out: AsrRawSegment[] = [];
-
-  const decodeEntities = (s: string): string => {
-    return s
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'")
-      .replace(/&apos;/g, "'")
-      .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)));
-  };
-
-  const textTagRe = /<text\b[^>]*?start="([^"]+)"(?:[^>]*?dur="([^"]+)")?[^>]*>([\s\S]*?)<\/text>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = textTagRe.exec(xmlText)) !== null) {
-    const startSec = parseFloat(match[1]);
-    const durSec = match[2] ? parseFloat(match[2]) : 2.0;
-    const rawContent = decodeEntities(match[3]).replace(/<[^>]+>/g, '').replace(/\n+/g, ' ').trim();
-    const text = stripSpeakerPrefix(rawContent);
-    if (!text) continue;
-    const startMs = Math.round(startSec * 1000);
-    const endMs = startMs + Math.round(durSec * 1000);
-    out.push({
-      text,
-      normText: text.toLowerCase(),
-      startMs,
-      endMs,
-    });
-  }
-
-  if (out.length === 0) {
-    const pTagRe = /<p\b[^>]*?t="(\d+)"(?:[^>]*?d="(\d+)")?[^>]*>([\s\S]*?)<\/p>/gi;
-    while ((match = pTagRe.exec(xmlText)) !== null) {
-      const startMs = parseInt(match[1], 10);
-      const durMs = match[2] ? parseInt(match[2], 10) : 2000;
-      const rawContent = decodeEntities(match[3]).replace(/<[^>]+>/g, '').replace(/\n+/g, ' ').trim();
-      const text = stripSpeakerPrefix(rawContent);
-      if (!text) continue;
-      out.push({
-        text,
-        normText: text.toLowerCase(),
-        startMs,
-        endMs: startMs + durMs,
-      });
+  for (const [tags, start, duration, scale] of [
+    [/<text\b([^>]*)>([\s\S]*?)<\/text>/gi, 'start', 'dur', 1000],
+    [/<p\b([^>]*)>([\s\S]*?)<\/p>/gi, 't', 'd', 1],
+  ] as const) {
+    for (const [, attrs, content] of xmlText.matchAll(tags)) {
+      let startMs = NaN, durMs = NaN;
+      for (const [, key, , value] of attrs.matchAll(/\s(start|dur|t|d)\s*=\s*(["'])(\d+(?:\.\d+)?|\.\d+)\2/gi)) {
+        if (key.toLowerCase() === start) startMs = Math.round(Number(value) * scale);
+        if (key.toLowerCase() === duration) durMs = Math.round(Number(value) * scale);
+      }
+      const raw = content.replace(/<[^>]+>/g, '').replace(/&(amp|lt|gt|quot|apos|#\d+|#x[\da-fA-F]+);/g, decodeEntity);
+      appendCaption(out, raw, startMs, durMs, 2000);
     }
+    if (out.length) break;
   }
-
   return out.sort((a, b) => a.startMs - b.startMs);
 }
 
@@ -898,6 +808,40 @@ export function areCaptionSegmentsEqual(
   return true;
 }
 
+/** Build once per immutable sentence snapshot. On irregular tracks preserve first-on-tie order. */
+export function createActiveSentenceLookup<T extends { startMs: number; endMs: number }>(
+  sentences: readonly T[],
+): (nowMs: number) => T | undefined {
+  const disjoint = sentences.every((s, i) =>
+    s.startMs < s.endMs && (i === 0 || sentences[i - 1].endMs <= s.startMs),
+  );
+  if (!disjoint) {
+    return nowMs => sentences.reduce<T | undefined>((best, s) =>
+      s.startMs <= nowMs && nowMs < s.endMs && (!best || s.startMs > best.startMs) ? s : best,
+    undefined);
+  }
+  // Estimate from mean spacing. Only a verified hit can bypass binary search.
+  const last = sentences.length - 1;
+  const origin = sentences[0]?.startMs ?? 0;
+  const scale = last > 0 ? last / (sentences[last].startMs - origin) : 0;
+  let previous: T | undefined;
+  return nowMs => {
+    if (previous && previous.startMs <= nowMs && nowMs < previous.endMs) return previous;
+    const guess = sentences[Math.floor((nowMs - origin) * scale)];
+    if (guess && guess.startMs <= nowMs && nowMs < guess.endMs) return previous = guess;
+    // Lower bound on endMs: every earlier sentence has already expired.
+    let lo = 0;
+    let hi = sentences.length;
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      if (sentences[mid].endMs <= nowMs) lo = mid + 1;
+      else hi = mid;
+    }
+    previous = sentences[lo];
+    return previous && previous.startMs <= nowMs ? previous : undefined;
+  };
+}
+
 /**
  * Finds the earliest upcoming cue start within `maxLeadMs` when no cue covers `nowMs`,
  * allowing immediate hide/swap if YouTube paints native captions slightly ahead of playback time.
@@ -909,7 +853,7 @@ export function findPrepaintSnapMs(
 ): number | null {
   let nearestStart = Infinity;
   for (const cue of cues) {
-    if (cue.startMs <= nowMs && nowMs <= cue.endMs) {
+    if (cue.startMs <= nowMs && nowMs < cue.endMs) {
       return null;
     }
     if (cue.startMs > nowMs && cue.startMs <= nowMs + maxLeadMs && cue.startMs < nearestStart) {
@@ -921,3 +865,72 @@ export function findPrepaintSnapMs(
 
 export * from './subtitle-scheduler.ts';
 export * from './subtitle-worker.ts';
+
+// Display arrays are append-only within a session. A new session replaces the array.
+type DisplayEntry = { startMs: number; sourceText?: string; sentenceId?: string };
+const memberships = new WeakMap<readonly DisplayEntry[], {
+  count: number; indexed: number; latest: number; ids: Set<string>; anonymousAt: Map<string, boolean>;
+}>();
+
+export function hasDisplayCue(cues: readonly DisplayEntry[], startMs: number, text: string, id?: string) {
+  let index = memberships.get(cues);
+  if (!index || index.count > cues.length) {
+    index = { count: 0, indexed: 0, latest: -Infinity, ids: new Set(), anonymousAt: new Map() };
+    memberships.set(cues, index);
+  }
+  const { ids, anonymousAt } = index;
+  while (index.count < cues.length) {
+    const cue = cues[index.count++];
+    if (cue.sentenceId !== undefined) ids.add(cue.sentenceId);
+    if (cue.startMs > index.latest) index.latest = cue.startMs;
+  }
+  if (id !== undefined && ids.has(id)) return true;
+  if (startMs > index.latest) return false;
+  while (index.indexed < cues.length) {
+    const { sourceText, startMs, sentenceId } = cues[index.indexed++];
+    if (sourceText === undefined) continue;
+    const key = `${startMs}:${sourceText}`;
+    if (sentenceId === undefined || !anonymousAt.has(key)) anonymousAt.set(key, sentenceId === undefined);
+  }
+  const key = `${startMs}:${text}`;
+  return id === undefined ? anonymousAt.has(key) : anonymousAt.get(key) === true;
+}
+
+const displayIndexes = new WeakMap<readonly SplitCuePiece[], { sorted: SplitCuePiece[]; ends: number[] }>();
+
+export function displayCueWindow(cues: readonly SplitCuePiece[], nowMs: number, leadMs: number) {
+  let index = displayIndexes.get(cues);
+  if (!index || index.sorted.length > cues.length) {
+    index = { sorted: [], ends: [] };
+    displayIndexes.set(cues, index);
+  }
+  const { sorted, ends } = index;
+  let changed = sorted.length;
+  for (let i = changed; i < cues.length; i++) {
+    const cue = cues[i];
+    if (i && sorted[i - 1].startMs > cue.startMs) changed = 0;
+    sorted.push(cue);
+  }
+  // Stable sorting preserves arrival order for ties. Ordered appends touch only the suffix.
+  if (changed === 0 && sorted.length > 1) sorted.sort((a, b) => a.startMs - b.startMs);
+  // Prefix maxima stay monotone even if a long interval encloses shorter ones.
+  for (let i = changed; i < sorted.length; i++) {
+    ends[i] = Math.max(ends[i - 1] ?? -Infinity, sorted[i].endMs);
+  }
+  let lo = 0, hi = ends.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (ends[mid] <= nowMs) lo = mid + 1;
+    else hi = mid;
+  }
+  const first = sorted[lo];
+  if (first && first.startMs > nowMs && first.startMs <= nowMs + leadMs) nowMs = first.startMs;
+  let nextBoundaryMs = Infinity;
+  let stop = lo;
+  while (stop < sorted.length && sorted[stop].startMs <= nowMs) {
+    const end = sorted[stop++].endMs;
+    if (end > nowMs) nextBoundaryMs = Math.min(nextBoundaryMs, end);
+  }
+  if (stop < sorted.length) nextBoundaryMs = Math.min(nextBoundaryMs, sorted[stop].startMs);
+  return { cues: sorted.slice(lo, stop), nowMs, nextBoundaryMs };
+}

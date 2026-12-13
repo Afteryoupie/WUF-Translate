@@ -23,6 +23,7 @@ export function selectNextSubtitleSentence<T extends MergedAsrSentence>(
   nowMs: number,
   playbackRate: number,
   isPending: (sentence: T) => boolean,
+  orderedEndpoints = false,
 ): T | undefined {
   if (!Array.isArray(sentences) || sentences.length === 0) return undefined;
 
@@ -32,8 +33,22 @@ export function selectNextSubtitleSentence<T extends MergedAsrSentence>(
   let bestActive: T | undefined;
   let bestUpcoming: T | undefined;
 
-  for (let i = 0; i < sentences.length; i++) {
+  // Only immutable snapshots with nondecreasing starts AND ends can skip both tails.
+  let first = 0;
+  if (orderedEndpoints) {
+    let hi = sentences.length;
+    while (first < hi) {
+      const mid = first + Math.floor((hi - first) / 2);
+      if (sentences[mid].endMs <= currentMs) first = mid + 1;
+      else hi = mid;
+    }
+  }
+  for (let i = first; i < sentences.length; i++) {
     const s = sentences[i];
+    if (s.startMs > horizonMs) {
+      if (orderedEndpoints) break;
+      continue;
+    }
     if (s.endMs <= currentMs) continue;
     if (!isPending(s)) continue;
 

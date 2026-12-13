@@ -12,6 +12,7 @@
  *   splits recursively until segment-exact alignment is achieved.
  */
 
+import { partitionBySize, workerCount } from './batching.ts';
 import { globalCacheManager, type CacheManager } from './cache-manager.ts';
 
 export interface BatchItem {
@@ -56,54 +57,8 @@ export function partitionTextBatches(
   subsequentBatchMaxCount: number = 15,
   subsequentBatchMaxChars: number = 3000,
 ): BatchItem[][] {
-  if (items.length === 0) return [];
-
-  const batches: BatchItem[][] = [];
-  let currentIndex = 0;
-
-  // 1. First batch (Fast-path)
-  const firstBatch: BatchItem[] = [];
-  let firstChars = 0;
-  while (currentIndex < items.length) {
-    const item = items[currentIndex];
-    const textLen = item.text.length;
-    if (
-      firstBatch.length > 0 &&
-      (firstBatch.length >= firstBatchMaxCount || firstChars + textLen > firstBatchMaxChars)
-    ) {
-      break;
-    }
-    firstBatch.push(item);
-    firstChars += textLen;
-    currentIndex++;
-  }
-  if (firstBatch.length > 0) {
-    batches.push(firstBatch);
-  }
-
-  // 2. Subsequent batches
-  while (currentIndex < items.length) {
-    const batch: BatchItem[] = [];
-    let currentChars = 0;
-    while (currentIndex < items.length) {
-      const item = items[currentIndex];
-      const textLen = item.text.length;
-      if (
-        batch.length > 0 &&
-        (batch.length >= subsequentBatchMaxCount || currentChars + textLen > subsequentBatchMaxChars)
-      ) {
-        break;
-      }
-      batch.push(item);
-      currentChars += textLen;
-      currentIndex++;
-    }
-    if (batch.length > 0) {
-      batches.push(batch);
-    }
-  }
-
-  return batches;
+  return partitionBySize(items, item => item.text.length,
+    firstBatchMaxCount, firstBatchMaxChars, subsequentBatchMaxCount, subsequentBatchMaxChars);
 }
 
 /**
@@ -181,7 +136,6 @@ export async function scheduleBatchTranslation(
 
   const cache = config?.cache ?? globalCacheManager;
   const signal = config?.signal;
-  const concurrency = Math.max(1, config?.concurrency ?? 2);
   const results: string[] = new Array(texts.length).fill('');
   const missItems: BatchItem[] = [];
 
@@ -278,7 +232,7 @@ export async function scheduleBatchTranslation(
     }
   }
 
-  const workers = Array.from({ length: Math.min(concurrency, batches.length) }, () => worker());
+  const workers = Array.from({ length: workerCount(config?.concurrency ?? 2, batches.length) }, () => worker());
   await Promise.all(workers);
 
   return results;

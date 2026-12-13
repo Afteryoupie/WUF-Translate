@@ -1,8 +1,5 @@
 import type { MergedAsrSentence } from './youtube-pipeline.ts';
-import {
-  computeSubtitleLookaheadMs,
-  selectNextSubtitleSentence,
-} from './subtitle-scheduler.ts';
+import { computeSubtitleLookaheadMs, selectNextSubtitleSentence } from './subtitle-scheduler.ts';
 
 export type SubtitleWorkerEngine = 'openai-compat-local' | 'google-translate';
 
@@ -134,7 +131,8 @@ export function createSubtitleWorker(deps: SubtitleWorkerDeps): SubtitleWorker {
   const inFlightWorkKeys = new Set<string>();
   const activeCountByEngine = new Map<string, number>();
   const engineStates = new Map<string, EngineRuntimeState>();
-  const timerByEngine = new Map<string, unknown>();
+  let orderedEndpoints = false;
+  let timer: { handle: unknown } | undefined;
 
   let isWaking = false;
   let wakeRequested = false;
@@ -154,18 +152,11 @@ export function createSubtitleWorker(deps: SubtitleWorkerDeps): SubtitleWorker {
     return st;
   };
 
-  const clearEngineTimer = (engine: string) => {
-    if (timerByEngine.has(engine)) {
-      const handle = timerByEngine.get(engine);
-      timerByEngine.delete(engine);
-      safeCall(() => deps.clearTimer(handle));
-    }
-  };
-
-  const clearAllTimers = () => {
-    for (const engine of [...timerByEngine.keys()]) {
-      clearEngineTimer(engine);
-    }
+  const clearWakeTimer = () => {
+    if (!timer) return;
+    const { handle } = timer;
+    timer = undefined;
+    safeCall(() => deps.clearTimer(handle));
   };
 
   const makeWorkKey = (generation: number, sentenceId: string): string =>
@@ -197,54 +188,6 @@ export function createSubtitleWorker(deps: SubtitleWorkerDeps): SubtitleWorker {
     const rawCap = Math.max(0, deps.capacity(engine));
     const engState = getEngineState(engine);
     return engState.probeMode ? Math.min(1, rawCap) : rawCap;
-  };
-
-  const scheduleEngineWakeTimer = (session: SubtitleSession): void => {
-    const engine = session.engine;
-    clearEngineTimer(engine);
-
-    if (disposed || haltedForSession || !currentSession || currentSession.generation !== session.generation) {
-      return;
-    }
-
-    const effectiveCap = getEffectiveCapacity(engine);
-    if (effectiveCap <= 0 || getActiveCount(engine) >= effectiveCap) {
-      return;
-    }
-
-    const clockNow = deps.now();
-    const engState = getEngineState(engine);
-    const { nowMs, playbackRate } = deps.getPlayback();
-    const currentMs = Number.isFinite(nowMs) ? nowMs : 0;
-    const horizonMs = currentMs + computeSubtitleLookaheadMs(playbackRate);
-
-    let earliestReadyAt = Infinity;
-    for (const sentence of session.sentences) {
-      if (sentence.endMs <= currentMs || sentence.startMs > horizonMs) continue;
-      const st = sentenceStates.get(sentence.id);
-      if (!st || st.status !== 'pending') continue;
-      if (inFlightWorkKeys.has(makeWorkKey(session.generation, sentence.id))) continue;
-
-      const candidateReadyAt = Math.max(st.retryAtMs, engState.cooldownUntilMs);
-      if (candidateReadyAt < earliestReadyAt) {
-        earliestReadyAt = candidateReadyAt;
-      }
-    }
-
-    if (!Number.isFinite(earliestReadyAt)) {
-      return;
-    }
-
-    const delayMs = earliestReadyAt - clockNow;
-    if (delayMs <= 0) {
-      return;
-    }
-
-    const handle = deps.setTimer(() => {
-      timerByEngine.delete(engine);
-      wake();
-    }, delayMs);
-    timerByEngine.set(engine, handle);
   };
 
   const dispatchOne = (session: SubtitleSession, sentence: WorkerSentence): void => {
@@ -336,7 +279,7 @@ export function createSubtitleWorker(deps: SubtitleWorkerDeps): SubtitleWorker {
           currentState.status = 'failed';
           currentState.retryAtMs = 0;
           haltedForSession = true;
-          clearAllTimers();
+          clearWakeTimer();
           safeCall(() =>
             deps.onDiagnostic({
               type: 'failure',
@@ -385,37 +328,19 @@ export function createSubtitleWorker(deps: SubtitleWorkerDeps): SubtitleWorker {
         }
 
         // Sentence-level retry state transition BEFORE calling onError
-        if (error.code === 'ABORTED' || error.code === 'CONTENT_REJECTED') {
-          currentState.status = 'failed';
-          currentState.retryAtMs = 0;
-        } else if (error.code === 'TIMEOUT' && session.engine === 'openai-compat-local') {
+        let retry = currentState.attempts < MAX_SENTENCE_ATTEMPTS &&
+          error.code !== 'ABORTED' && error.code !== 'CONTENT_REJECTED';
+        if (retry && error.code === 'TIMEOUT' && engine === 'openai-compat-local') {
           const { nowMs, playbackRate } = deps.getPlayback();
           const currentMs = Number.isFinite(nowMs) ? nowMs : 0;
-          const horizonMs = currentMs + computeSubtitleLookaheadMs(playbackRate);
-          const stillInRange = sentence.endMs > currentMs && sentence.startMs <= horizonMs;
-          if (
-            stillInRange &&
-            currentState.timeoutRetries < 1 &&
-            currentState.attempts < MAX_SENTENCE_ATTEMPTS
-          ) {
-            currentState.timeoutRetries += 1;
-            currentState.status = 'pending';
-            const delayMs =
-              currentState.attempts === 1 ? RETRY_DELAY_FIRST_MS : RETRY_DELAY_SECOND_MS;
-            currentState.retryAtMs = clockNow + delayMs;
-          } else {
-            currentState.status = 'failed';
-            currentState.retryAtMs = 0;
-          }
-        } else if (currentState.attempts < MAX_SENTENCE_ATTEMPTS) {
-          currentState.status = 'pending';
-          const delayMs =
-            currentState.attempts === 1 ? RETRY_DELAY_FIRST_MS : RETRY_DELAY_SECOND_MS;
-          currentState.retryAtMs = clockNow + delayMs;
-        } else {
-          currentState.status = 'failed';
-          currentState.retryAtMs = 0;
+          retry = currentState.timeoutRetries === 0 && sentence.endMs > currentMs &&
+            sentence.startMs <= currentMs + computeSubtitleLookaheadMs(playbackRate);
+          if (retry) currentState.timeoutRetries++;
         }
+        currentState.status = retry ? 'pending' : 'failed';
+        currentState.retryAtMs = retry
+          ? clockNow + (currentState.attempts === 1 ? RETRY_DELAY_FIRST_MS : RETRY_DELAY_SECOND_MS)
+          : 0;
 
         safeCall(() =>
           deps.onDiagnostic({
@@ -463,48 +388,35 @@ export function createSubtitleWorker(deps: SubtitleWorkerDeps): SubtitleWorker {
       wakeRequested = false;
       const session = currentSession;
       const engine = session.engine;
-      const engState = getEngineState(engine);
-      const clockNow = deps.now();
-
-      if (clockNow < engState.cooldownUntilMs) {
-        break;
-      }
-
-      const maxCap = getEffectiveCapacity(engine);
-      if (getActiveCount(engine) >= maxCap) {
-        break;
-      }
+      clearWakeTimer();
+      if (getActiveCount(engine) >= getEffectiveCapacity(engine)) break;
 
       const { nowMs, playbackRate } = deps.getPlayback();
+      const clockNow = deps.now();
+      const { cooldownUntilMs } = getEngineState(engine);
+      let earliest = Infinity;
+      const next = selectNextSubtitleSentence(session.sentences, nowMs, playbackRate, candidate => {
+        const state = sentenceStates.get(candidate.id);
+        if (state?.status !== 'pending' || inFlightWorkKeys.has(makeWorkKey(session.generation, candidate.id))) {
+          return false;
+        }
+        const ready = Math.max(state.retryAtMs, cooldownUntilMs);
+        earliest = Math.min(earliest, ready);
+        return ready <= clockNow;
+      }, orderedEndpoints);
 
-      const nextSentence = selectNextSubtitleSentence(
-        session.sentences,
-        nowMs,
-        playbackRate,
-        (candidate) => {
-          const st = sentenceStates.get(candidate.id);
-          if (!st || st.status !== 'pending') return false;
-          if (inFlightWorkKeys.has(makeWorkKey(session.generation, candidate.id))) {
-            return false;
-          }
-          if (st.retryAtMs > clockNow) return false;
-          return true;
-        },
-      );
-
-      if (!nextSentence) {
+      if (!next) {
+        if (Number.isFinite(earliest) && earliest > clockNow) {
+          const scheduled = { handle: deps.setTimer(() => {
+            if (timer !== scheduled) return;
+            timer = undefined;
+            wake();
+          }, earliest - clockNow) };
+          timer = scheduled;
+        }
         break;
       }
-
-      dispatchOne(session, nextSentence);
-
-      if (wakeRequested) {
-        continue;
-      }
-    }
-
-    if (!disposed && !haltedForSession && currentSession !== null) {
-      scheduleEngineWakeTimer(currentSession);
+      dispatchOne(session, next);
     }
   };
 
@@ -527,18 +439,23 @@ export function createSubtitleWorker(deps: SubtitleWorkerDeps): SubtitleWorker {
 
   const replaceSession = (session: SubtitleSession): void => {
     if (disposed) return;
-    if (!session || typeof session.generation !== 'number') return;
+    if (!session || !Number.isFinite(session.generation)) return;
     if (session.generation <= highestGeneration) return;
 
     highestGeneration = session.generation;
-    clearAllTimers();
+    clearWakeTimer();
     currentSession = {
       ...session,
       sentences: [...session.sentences],
     };
     haltedForSession = false;
     sentenceStates = new Map<string, InternalSentenceState>();
+    orderedEndpoints = true;
+    let previous: WorkerSentence | undefined;
     for (const s of currentSession.sentences) {
+      orderedEndpoints &&= s.startMs < s.endMs && (!previous ||
+        (previous.startMs <= s.startMs && previous.endMs <= s.endMs));
+      previous = s;
       sentenceStates.set(s.id, {
         attempts: 0,
         timeoutRetries: 0,
@@ -551,7 +468,7 @@ export function createSubtitleWorker(deps: SubtitleWorkerDeps): SubtitleWorker {
 
   const stop = (): void => {
     if (disposed) return;
-    clearAllTimers();
+    clearWakeTimer();
     currentSession = null;
     haltedForSession = false;
     sentenceStates.clear();
@@ -559,7 +476,7 @@ export function createSubtitleWorker(deps: SubtitleWorkerDeps): SubtitleWorker {
 
   const dispose = (): void => {
     if (disposed) return;
-    clearAllTimers();
+    clearWakeTimer();
     currentSession = null;
     haltedForSession = true;
     sentenceStates.clear();

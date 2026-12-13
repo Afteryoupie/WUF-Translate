@@ -62,24 +62,7 @@ export async function translateWithGoogle(
     });
   }
 
-  if (texts.length === 0) {
-    return [];
-  }
-
   const translateSingleText = async (text: string): Promise<string> => {
-    // Google can translate or truncate our DOM placeholders. Keep them out of
-    // the request and translate only the prose between them.
-    const pieces = text.split(/(<<<WUF_(?:TAG|END)_\d+>>>|⟪WUPAGE\d+⟫)/g);
-    if (pieces.length > 1) {
-      const prose = pieces.filter((_, index) => index % 2 === 0);
-      const translated = await translateWithGoogle({ ...options, texts: prose });
-      let cursor = 0;
-      return pieces.map((piece, index) => (index % 2 ? piece : translated[cursor++])).join('');
-    }
-    if (!text.trim()) {
-      return text;
-    }
-
     const url = new URL(endpointUrl);
     url.searchParams.set('client', 'gtx');
     url.searchParams.set('sl', sourceLanguage || 'auto');
@@ -123,22 +106,28 @@ export async function translateWithGoogle(
     return parseGoogleSinglePayload(json);
   };
 
-  if (texts.length === 1) {
-    return [await translateSingleText(texts[0])];
+  // Captured separators occupy odd positions. Only prose enters the shared queue.
+  const rows = texts.map(text => text.split(/(<<<WUF_(?:TAG|END)_\d+>>>|⟪WUPAGE\d+⟫)/g));
+  const translations = new Map<string, string>();
+  for (const row of rows) {
+    for (let i = 0; i < row.length; i += 2) {
+      if (row[i].trim()) translations.set(row[i], row[i]);
+    }
   }
 
-  const results = new Array<string>(texts.length);
-  const concurrency = Math.min(3, texts.length);
-  let nextIndex = 0;
-  await Promise.all(
-    Array.from({ length: concurrency }, async () => {
-      while (nextIndex < texts.length) {
-        signal?.throwIfAborted?.();
-        const index = nextIndex++;
-        results[index] = await translateSingleText(texts[index]);
+  const pending = translations.keys();
+  let stopped = false;
+  async function worker() {
+    try {
+      for (const text of pending) {
+        if (stopped) return;
+        translations.set(text, await translateSingleText(text));
       }
-    }),
-  );
-
-  return results;
+    } catch (error) {
+      stopped = true;
+      throw error;
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(3, translations.size) }, worker));
+  return rows.map(row => row.map((piece, i) => i % 2 ? piece : translations.get(piece) ?? piece).join(''));
 }

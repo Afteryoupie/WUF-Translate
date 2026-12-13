@@ -8,24 +8,11 @@ import {
 export { WUF_DICTIONARIES, WUF_TRANSLATION_KEYS, type WufI18nKey };
 
 export function resolveUiLocale(raw?: string | null): UiLocale {
-  if (!raw) return 'zh-TW';
-  const trimmed = raw.trim();
-  if ((UI_LOCALES as readonly string[]).includes(trimmed)) {
-    return trimmed as UiLocale;
+  const [language, scriptOrRegion] = (raw ?? '').trim().toLowerCase().split(/[-_]/, 2);
+  if (language === 'zh') {
+    return ['tw', 'hk', 'hant'].includes(scriptOrRegion) ? 'zh-TW' : 'zh-CN';
   }
-  const lower = trimmed.toLowerCase().replace('_', '-');
-  if (lower.startsWith('zh-tw') || lower.startsWith('zh-hk') || lower.startsWith('zh-hant')) {
-    return 'zh-TW';
-  }
-  if (lower.startsWith('zh')) {
-    return 'zh-CN';
-  }
-  for (const candidate of ['en', 'ja', 'ko', 'es', 'fr', 'de'] as const) {
-    if (lower.startsWith(candidate)) {
-      return candidate;
-    }
-  }
-  return 'zh-TW';
+  return UI_LOCALES.find(locale => locale === language) ?? 'zh-TW';
 }
 
 export function t(locale: UiLocale, key: WufI18nKey): string {

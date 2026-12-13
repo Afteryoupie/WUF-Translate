@@ -1,3 +1,4 @@
+import { INLINE_MARKER } from './inline-markers.ts';
 import type {
   ActiveProviderConfig,
   OpenCCVariant,
@@ -9,7 +10,7 @@ import type {
 import { computeCacheKey, globalCacheManager } from '../lib/cache-manager.ts';
 import { DEFAULT_LOCAL_PROFILE, resolvePresetProvider } from '../lib/provider-profiles.ts';
 import {
-  ensureLocalLlamaServer,
+  raceWithAbort,
   isWatchdogLoopbackUrl,
   probeWatchdogEndpoint,
 } from '../lib/watchdog-client.ts';
@@ -17,6 +18,7 @@ import { WufProviderError } from '../providers/errors.ts';
 import {
   resolveChatCompletionsUrl,
   translateWithOpenAICompat,
+  waitForLocalModel,
 } from '../providers/openai-compat.ts';
 import { translateWithOpenCC } from '../providers/opencc.ts';
 import { normalizeProtectedText } from '../vendor/wupage/shared/protected-text';
@@ -36,7 +38,7 @@ export interface LocalWebpageTranslationOptions {
   maxChunkChars?: number;
 }
 
-const PROTECTED_TOKEN_RE = /⟪WUPAGE\d+⟫|<<<WUF_TAG_\d+>>>[\s\S]*?<<<WUF_END_\d+>>>|<<<WUF_TAG_\d+>>>/gu;
+const PROTECTED_TOKEN_RE = new RegExp(`⟪WUPAGE\\d+⟫|${INLINE_MARKER.source}`, 'gu');
 const WUPAGE_TOKEN_SPLIT_RE = /(⟪WUPAGE\d+⟫)/gu;
 const WUPAGE_TOKEN_EXACT_RE = /^⟪WUPAGE\d+⟫$/u;
 const WUPAGE_MARKER_SCAN_RE = /⟪WUPAGE\d+⟫/gu;
@@ -496,27 +498,6 @@ export function reassembleParagraphChunks(
     .join('');
 }
 
-async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  signal.throwIfAborted();
-  return await new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      value => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      err => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
-}
-
 function buildPlainTextSystemPrompt(
   targetLanguage: string,
   customPrompt: string,
@@ -624,24 +605,10 @@ export async function translateLocalWebpage(
   );
 
   let effectiveModel = configured.effectiveModel;
-  try {
-    await raceWithAbort(
-      ensureLocalLlamaServer(configured.baseUrl, effectiveModel, { apiKey: configured.apiKey }),
-      signal,
-    );
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    if (err instanceof WufProviderError) throw err;
-    throw new WufProviderError(err instanceof Error ? err.message : String(err), {
-      code: 'WATCHDOG_ERROR',
-      provider: 'openai-compat-local',
-      cause: err,
-    });
-  }
-  signal?.throwIfAborted();
-
+  // A server-selected model must be resolved before constructing its cache key.
   if (!effectiveModel && isWatchdogLoopbackUrl(configured.baseUrl)) {
-    const watchdog = await raceWithAbort(probeWatchdogEndpoint(configured.baseUrl), signal);
+    await waitForLocalModel(configured, effectiveModel, signal);
+    const watchdog = await raceWithAbort(probeWatchdogEndpoint(configured.baseUrl, { apiKey: configured.apiKey }), signal);
     signal?.throwIfAborted();
     effectiveModel = watchdog.currentModelId || watchdog.currentModel || '';
   }
@@ -658,23 +625,20 @@ export async function translateLocalWebpage(
   const openccVariant: OpenCCVariant = request.openccVariant ?? settings.openccVariant;
   const preservePlaceholders = Boolean(request.preservePlaceholders);
 
-  const cacheScope = await computeCacheKey({
-    sourceLang,
-    targetLang: request.targetLanguage,
-    engine: 'openai-compat-local',
+  // The non-crypto fallback stores literal tuples. Never put credentials in those keys.
+  const cacheable = !bypassCache && (!configured.apiKey || typeof globalThis.crypto?.subtle?.digest === 'function');
+  const cacheScope = cacheable ? await computeCacheKey({
+    sourceLang, targetLang: request.targetLanguage, engine: request.engine,
     model: effectiveModel || 'default',
     text: JSON.stringify({
-      version: 5,
-      pipeline: 'wuf-local-plain',
-      baseUrl: resolveChatCompletionsUrl(configured.baseUrl),
-      model: effectiveModel || 'default',
-      targetLanguage: request.targetLanguage,
-      sourceLanguage: sourceLang,
-      systemPrompt: configured.systemPrompt.trim(),
-      preservePlaceholders,
-      opencc: [Boolean(applyOpenCC), openccVariant],
+      version: 6, baseUrl: resolveChatCompletionsUrl(configured.baseUrl),
+      apiKey: configured.apiKey, prompt: configured.systemPrompt.trim(),
+      temperature: configured.temperature, thinking: configured.thinkingLevel,
+      extra: configured.extraBodyJson, routing: configured.routingSort, fallbacks: configured.allowFallbacks,
+      preservePlaceholders, opencc: [Boolean(applyOpenCC), openccVariant],
     }),
-  });
+  }) : '';
+  const cacheKey = { sourceLang, targetLang: request.targetLanguage, engine: request.engine, model: cacheScope };
 
   const translations = new Array<string>(request.texts.length);
   let cachedCount = 0;
@@ -689,14 +653,9 @@ export async function translateLocalWebpage(
       continue;
     }
 
-    if (!bypassCache) {
-      const hit = await globalCacheManager.get({
-        text: sourceText,
-        sourceLang,
-        targetLang: request.targetLanguage,
-        engine: 'openai-compat-local',
-        model: cacheScope,
-      });
+    if (cacheable) {
+      const hit = await globalCacheManager.get({ ...cacheKey, text: sourceText });
+      signal?.throwIfAborted();
       if (hit !== null) {
         const validated = preservePlaceholders && /⟪WUPAGE\d+⟫/u.test(sourceText)
           ? validateProtectedWebpageText(sourceText, hit)
@@ -772,17 +731,8 @@ export async function translateLocalWebpage(
 
     translations[i] = reassembled;
 
-    if (!bypassCache && reassembled.trim() && reassembled !== sourceText) {
-      await globalCacheManager.setBatch([
-        {
-          text: sourceText,
-          translatedText: reassembled,
-          sourceLang,
-          targetLang: request.targetLanguage,
-          engine: 'openai-compat-local',
-          model: cacheScope,
-        },
-      ]);
+    if (cacheable && reassembled.trim() && reassembled !== sourceText) {
+      await globalCacheManager.set({ ...cacheKey, text: sourceText, translatedText: reassembled });
     }
   }
 

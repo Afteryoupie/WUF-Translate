@@ -72,31 +72,22 @@ function resolveYouTubeRoot(): ParentNode {
 
 function ensureTranslator(): WufDomTranslator | WufWuPageTranslator {
   if (pageTranslator) return pageTranslator;
+  const callbacks = {
+    onProgress: showTranslationProgress,
+    onStateChange: (translated: boolean) => {
+      void sendWufRuntimeMessage({ type: 'wuf:set-page-translated', translated }).catch(() => {});
+      if (translated) void sendWufRuntimeMessage({ type: 'wuf:sticky-set' }).catch(() => {});
+      else if (!suppressStickyClear) void sendWufRuntimeMessage({ type: 'wuf:sticky-clear' }).catch(() => {});
+    },
+  };
   if (!preserveYouTube) {
-    pageTranslator = new WufWuPageTranslator({ onProgress: showTranslationProgress,
-      onStateChange: translated => {
-        void sendWufRuntimeMessage({ type: 'wuf:set-page-translated', translated }).catch(() => {});
-        if (translated) void sendWufRuntimeMessage({ type: 'wuf:sticky-set' }).catch(() => {});
-        else if (!suppressStickyClear) void sendWufRuntimeMessage({ type: 'wuf:sticky-clear' }).catch(() => {});
-      } });
+    pageTranslator = new WufWuPageTranslator(callbacks);
     return pageTranslator;
   }
   pageTranslator = new WufDomTranslator({
-    // Keep YouTube's endless recommendation feed out of the comment queue.
+    ...callbacks,
     root: resolveYouTubeRoot(),
     doc: document,
-    onProgress: showTranslationProgress,
-    onStateChange: (translated) => {
-      void sendWufRuntimeMessage({
-        type: 'wuf:set-page-translated',
-        translated,
-      }).catch(() => {});
-      if (translated) {
-        void sendWufRuntimeMessage({ type: 'wuf:sticky-set' }).catch(() => {});
-      } else if (!suppressStickyClear) {
-        void sendWufRuntimeMessage({ type: 'wuf:sticky-clear' }).catch(() => {});
-      }
-    },
     getConfig: async () => {
       const resp = await sendWufRuntimeMessage<SettingsSnapshotPayload>({
         type: 'wuf:get-settings',
@@ -131,14 +122,11 @@ function ensureTranslator(): WufDomTranslator | WufWuPageTranslator {
         engine: wp.engine,
         targetLanguage: wp.targetLanguage,
         displayMode: wp.displayMode,
+        modelOverride: wp.customModelOverride || undefined,
         batchConfig,
-
       };
     },
-    translateBatch: async (texts, signal) => {
-      const snapshot = await sendWufRuntimeMessage<SettingsSnapshotPayload>({ type: 'wuf:get-settings' });
-      const preset = snapshot.ok ? snapshot.data.runtimeSettings.webpage
-        : { engine: 'openai-compat-local' as const, targetLanguage: 'zh-TW', customModelOverride: '' };
+    translateBatch: async (texts, signal, preset) => {
       const requestId = `dom:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
       const cancel = () => { void sendWufRuntimeMessage({ type: 'wuf:cancel-webpage-request', requestId }); };
       signal?.throwIfAborted();
@@ -146,7 +134,7 @@ function ensureTranslator(): WufDomTranslator | WufWuPageTranslator {
       try {
         const response = await sendWufRuntimeMessage<TranslationResponse>({ type: 'wuf:translate-text', requestId, request: {
           texts, targetLanguage: preset.targetLanguage, engine: preset.engine, purpose: 'webpage',
-          modelOverride: preset.customModelOverride || undefined,
+          modelOverride: preset.modelOverride,
         } });
         signal?.throwIfAborted();
         if (!response.ok) throw new Error(response.error.message);

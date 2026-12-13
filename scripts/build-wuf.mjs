@@ -104,6 +104,7 @@ await build({
   outdir: outDir,
   bundle: true,
   format: 'esm',
+  splitting: true,
   target: 'es2022',
   platform: 'browser',
   define: { 'import.meta.env.MODE': '"production"' },

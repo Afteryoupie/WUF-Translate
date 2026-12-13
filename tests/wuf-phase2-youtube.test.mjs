@@ -346,3 +346,57 @@ test('YouTube Subtitle In-Place Replacement: ensures segments are replaced per-s
   assert.equal(seg3.textContent, '第三句話。');
   assert.notEqual(seg1.textContent, '第一句話。 第二句話。 第三句話。');
 });
+
+test('caption timestamps and text survive XML attribute permutations and JSON3 conversion', () => {
+  for (const start of [0, 1, 999, 32045]) for (const dur of [1, 999, 3210]) {
+    const expected = parseCaptionResponse({events: [{
+      tStartMs: start, dDurationMs: dur, segs: [{utf8: 'A 😀 &lt; <x>'}],
+    }]});
+    for (const [tag, from, length] of [
+      ['text', 'start="' + start / 1000 + '"', 'dur="' + dur / 1000 + '"'],
+      ['p', 't="' + start + '"', 'd="' + dur + '"'],
+    ]) for (const attrs of [[from, length], [length, from]]) {
+      for (const emoji of ['&#128512;', '&#x1F600;']) {
+        const xml = `<${tag} id="7" ${attrs.join(' ')}><s>A ${emoji} &amp;lt; &lt;x&gt;</s></${tag}>`;
+        assert.deepEqual(parseCaptionResponse(xml), expected, xml);
+      }
+    }
+  }
+});
+
+test('invalid timestamps cannot poison neighboring captions', () => {
+  const valid = { tStartMs: 42, segs: [{utf8: 'ok'}] };
+  for (const bad of [NaN, Infinity, -1, 1e100]) {
+    const events = [null, {...valid, tStartMs: bad}, {...valid, dDurationMs: bad, segs: [null, ...valid.segs]}];
+    assert.deepEqual(parseCaptionResponse({events}), parseCaptionResponse({events: [valid]}));
+    const xml = `<text start="${bad}">bad</text><text start="0.042" dur="${bad}">ok</text>`;
+    assert.deepEqual(parseCaptionResponse(xml), parseCaptionResponse('<text start="0.042">ok</text>'));
+  }
+});
+
+test('ASR whitespace insertion preserves sentence timing and source ownership', () => {
+  for (const lang of ['en', 'zh-TW', 'ja']) for (const gap of [0, 100, 1199, 1200, 3999, 4000]) {
+    const rows = [{text: 'A', startMs: 0}, {text: 'B.', startMs: gap}, {text: 'C', startMs: gap + 500}];
+    const expected = heuristicMergeAsr(rows, lang);
+    for (let i = 0; i <= rows.length; i++) {
+      const input = rows.slice();
+      input.splice(i, 0, {text: ' \n\t', startMs: rows[i]?.startMs ?? gap + 600});
+      const merged = heuristicMergeAsr(input, lang);
+      assert.deepEqual(merged, expected);
+      assert.deepEqual(merged.flatMap(s => s.sourceSegs), rows);
+    }
+  }
+  assert.deepEqual(heuristicMergeAsr([{text: ' ', startMs: 0}]), []);
+});
+
+test('nested ASR ends preserve coverage until the next sentence boundary', () => {
+  for (const outer of [1000, 5000, 9000]) for (const inner of [300, 800, 2000]) {
+    const rows = [{text: 'A', startMs: 0, endMs: outer}, {text: 'B', startMs: 200, endMs: inner}];
+    assert.equal(heuristicMergeAsr(rows)[0].endMs, Math.max(outer, inner));
+    rows.push({text: 'C', startMs: 3500, endMs: 4000});
+    const merged = heuristicMergeAsr(rows);
+    assert.equal(merged.length, 3500 - Math.max(outer, inner) >= 2500 ? 2 : 1);
+    rows[1].text = 'B.';
+    assert.equal(heuristicMergeAsr(rows)[0].endMs, 3500 - Math.max(outer, inner) >= 2500 ? Math.max(outer, inner) : 3500);
+  }
+});

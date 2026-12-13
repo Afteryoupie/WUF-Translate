@@ -760,3 +760,92 @@ test('local TIMEOUT retry rules, ABORTED termination, intentionalEmpty, empty st
   assert.equal(h.results.length, 1);
   assert.equal(h.results[0].result.intentionalEmpty, true);
 });
+
+test('worker bounds timestamp reads to the playback window across seeks', () => {
+  for (const n of [1024, 16384]) {
+    let reads = 0;
+    const sentences = Array.from({ length: n }, (_, i) => ({
+      id: String(i), text: 'Line', sourceSegs: [], startMs: i * 200000,
+      get endMs() { reads++; return i * 200000 + 1000; },
+    }));
+    const h = createHarness(-100000);
+    h.worker.replaceSession({ generation: 1, engine: 'google-translate', sentences });
+    for (const i of [n - 2, 1, n / 2, 0]) {
+      reads = 0;
+      h.setPlayback(i * 200000 + 2000);
+      h.worker.wake();
+      assert.ok(reads <= 32, 'timestamp reads ' + reads);
+      assert.equal(h.requests.length, 0);
+    }
+    h.worker.dispose();
+  }
+});
+
+test('worker dispatch order matches a full timeline oracle across ties, nested intervals, and seeks', async () => {
+  for (const ends of [[3, 4, 5, 6], [8, 4, 5, 6], [3, 3, 5, 6]]) {
+    for (const starts of [[0, 1, 1, 3], [2, 0, 1, 3]]) {
+      for (const rate of [0.5, 1, 4]) {
+        const sentences = starts.map((s, i) => makeWorkerSentence(String(i), 15*s, 15*ends[i]));
+        const h = createHarness(-100000, rate);
+        h.worker.replaceSession({ generation: 1, engine: 'google-translate', sentences });
+        const pending = new Set(sentences);
+        let index = 0;
+        for (const now of [45000, 15000, 0, 90000]) {
+          h.setPlayback(now);
+          h.worker.wake();
+          const horizon = now + Math.min(90000, Math.max(20000, rate * 30000));
+          const active = [...pending].filter(s => s.startMs <= now && now < s.endMs);
+          const future = [...pending].filter(s => now < s.startMs && s.startMs <= horizon);
+          for (const s of [...active.sort((a,b) => b.startMs-a.startMs), ...future.sort((a,b) => a.startMs-b.startMs)]) {
+            const req = h.requests[index++];
+            assert.equal(req?.sentence.id, s.id);
+            pending.delete(s);
+            req.deferred.resolve({ ok: true, translation: '譯' });
+            await Promise.resolve();
+          }
+          assert.equal(h.requests.length, index);
+        }
+        h.worker.dispose();
+      }
+    }
+  }
+});
+
+test('invalid generations cannot replace a live session or poison its generation guard', async () => {
+  for (const invalid of [NaN, Infinity, -Infinity, 0, 1, -1]) {
+    const h = createHarness();
+    const session = { generation: 1, engine: 'openai-compat-local', sentences: [makeWorkerSentence('first', 0, 1)] };
+    h.worker.replaceSession(session);
+    h.worker.replaceSession({ ...session, generation: invalid, sentences: [] });
+    assert.equal(h.worker.getSentenceStatus('first'), 'in-flight', String(invalid));
+    h.requests[0].deferred.resolve({ ok: true, translation: '譯' });
+    await Promise.resolve();
+    assert.equal(h.results.length, 1);
+    h.worker.replaceSession({ ...session, generation: 2 });
+    assert.equal(h.requests.length, 2);
+    h.worker.dispose();
+  }
+});
+
+test('local retry traces respect delay, attempt limit, and one timeout retry', async () => {
+  const codes = ['INVALID_RESPONSE', 'TIMEOUT', 'ABORTED', 'CONTENT_REJECTED'];
+  for (const first of codes) for (const second of codes) for (const third of codes) {
+    const h = createHarness();
+    h.worker.replaceSession({ generation: 1, engine: 'openai-compat-local', sentences: [makeWorkerSentence('s', 0, 5)] });
+    let timeouts = 0;
+    for (const [i, code] of [first, second, third].entries()) {
+      assert.equal(h.requests.length, i+1);
+      h.requests[i].deferred.resolve({ ok: false, error: { code } });
+      await Promise.resolve();
+      const retry = i < 2 && (code === 'INVALID_RESPONSE' || (code === 'TIMEOUT' && ++timeouts === 1));
+      assert.equal(h.worker.getSentenceStatus('s'), retry ? 'pending' : 'failed');
+      assert.equal(h.timers.size, Number(retry));
+      if (!retry) break;
+      h.advanceClock(i === 0 ? 999 : 2999);
+      h.worker.wake();
+      assert.equal(h.requests.length, i+1);
+      h.advanceClock(1);
+    }
+    h.worker.dispose();
+  }
+});

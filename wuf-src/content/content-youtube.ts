@@ -3,8 +3,10 @@ import { sendWufRuntimeMessage } from '../lib/runtime-client.ts';
 import {
   areCaptionSegmentsEqual,
   chooseBestCaptionTrack,
+  createActiveSentenceLookup,
   createSubtitleWorker,
-  findPrepaintSnapMs,
+  displayCueWindow,
+  hasDisplayCue,
   getCurrentWatchVideoId,
   heuristicMergeAsr,
   isAsrTrack,
@@ -453,6 +455,8 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
   let waitingSentenceKey: string | null = null;
   let waitingBadgeReady = false;
   let sessionTerminalErrorText: string | null = null;
+  let workerSource: AsrRawSegment[] | null = null;
+  let lookupActive = createActiveSentenceLookup<WorkerSentence>([]);
   let currentWorkerSentences: WorkerSentence[] = [];
   let activationAtMs: number | null = null;
   let captionsReadyAtMs: number | null = null;
@@ -626,24 +630,9 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
     return false;
   };
 
-  const scheduleCueBoundaryTimer = (video: HTMLVideoElement | null, nowMs: number) => {
+  const scheduleCueBoundaryTimer = (video: HTMLVideoElement | null, nowMs: number, nextBoundaryMs: number) => {
     clearCueBoundaryTimer();
-    if (!state.active || !video || video.paused || state.displayCues.length === 0) return;
-
-    let nextBoundaryMs = Infinity;
-    for (const cue of state.displayCues) {
-      if (cue.startMs > nowMs && cue.startMs < nextBoundaryMs) {
-        nextBoundaryMs = cue.startMs;
-      }
-      if (cue.startMs <= nowMs && nowMs <= cue.endMs) {
-        const endTick = cue.endMs + 1;
-        if (endTick > nowMs && endTick < nextBoundaryMs) {
-          nextBoundaryMs = endTick;
-        }
-      }
-    }
-
-    if (!Number.isFinite(nextBoundaryMs)) return;
+    if (!state.active || !video || video.paused || !Number.isFinite(nextBoundaryMs)) return;
     const playbackRate = video.playbackRate > 0 ? video.playbackRate : 1;
     const delayMs = Math.max(1, Math.min(30_000, Math.round((nextBoundaryMs - nowMs) / playbackRate)));
     cueBoundaryTimer = setTimeout(() => {
@@ -707,7 +696,7 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
 
   const buildWorkerSentences = (): WorkerSentence[] => {
     if (
-      currentWorkerSentences.length === 0 ||
+      workerSource !== state.rawSegments ||
       !Array.isArray(state.mergedSentences) ||
       state.mergedSentencesSource !== state.rawSegments
     ) {
@@ -717,23 +706,16 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
         ...s,
         id: `s${idx}`,
       }));
+      lookupActive = createActiveSentenceLookup(currentWorkerSentences);
+      workerSource = state.rawSegments;
     }
     return currentWorkerSentences;
   };
 
   const findActiveSentenceAt = (nowMs: number): WorkerSentence | undefined => {
     if (state.rawSegments.length === 0) return undefined;
-    const sentences = buildWorkerSentences();
-    let best: WorkerSentence | undefined;
-    for (let i = 0; i < sentences.length; i++) {
-      const s = sentences[i];
-      if (s.startMs <= nowMs && nowMs < s.endMs) {
-        if (!best || s.startMs > best.startMs) {
-          best = s;
-        }
-      }
-    }
-    return best;
+    buildWorkerSentences();
+    return lookupActive(nowMs);
   };
 
   const syncStatusBadgeForPlayback = (effectiveNowMs: number, hasTranslatedCue: boolean) => {
@@ -880,18 +862,14 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
         }
         ensureCaptionContainerObserver(player);
         const rawNowMs = nowSec * 1000;
-        let effectiveNowMs = rawNowMs;
-        if (state.active) {
-          const container = getCaptionContainer(player);
-          if (container && hasVisibleNativeCaptionText(container)) {
-            effectiveNowMs = findPrepaintSnapMs(state.displayCues, rawNowMs, 150) ?? rawNowMs;
-          }
-        }
-        renderYouTubeDisplayCue(player, overlay, state.displayCues, effectiveNowMs, state.active, captionScale);
+        const container = state.active && getCaptionContainer(player);
+        const lead = container && hasVisibleNativeCaptionText(container) ? 150 : 0;
+        const { cues, nowMs: effectiveNowMs, nextBoundaryMs } = displayCueWindow(state.displayCues, rawNowMs, lead);
+        renderYouTubeDisplayCue(player, overlay, cues, effectiveNowMs, state.active, captionScale);
         const hasTranslatedCue = player.classList.contains('wuf-translated-cue-visible');
         syncStatusBadgeForPlayback(effectiveNowMs, hasTranslatedCue);
         overlay.updateAvoidance(!player.classList.contains('ytp-autohide'));
-        scheduleCueBoundaryTimer(getActiveVideo(), effectiveNowMs);
+        scheduleCueBoundaryTimer(getActiveVideo(), rawNowMs, nextBoundaryMs);
       }
     }
   };
@@ -927,7 +905,7 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
       const current = video.currentTime;
       updateActiveCues(current);
       if (
-        aheadOfTimeWorkerRunning &&
+        aheadOfTimeWorkerGen === state.sessionGen &&
         state.cachedSubtitlesConfig?.engine !== 'openai-compat-local' &&
         state.cachedSubtitlesConfig?.engine !== 'google-translate'
       ) {
@@ -943,15 +921,7 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
     const text = translation.replace(/\r?\n/g, ' ').trim();
     if (!text) return;
     const sentenceId = typeof sentence.id === 'string' ? sentence.id : undefined;
-    if (
-      state.displayCues.some(c =>
-        sentenceId !== undefined && c.sentenceId !== undefined
-          ? c.sentenceId === sentenceId
-          : c.startMs === sentence.startMs && c.sourceText === sentence.text,
-      )
-    ) {
-      return;
-    }
+    if (hasDisplayCue(state.displayCues, sentence.startMs, sentence.text, sentenceId)) return;
     const pieces = splitLongSubtitleCue(sentence.startMs, sentence.endMs, text, sentence.sourceSegs.map(s => s.startMs));
     state.displayCues.push(
       ...pieces.map(piece => ({
@@ -966,6 +936,29 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
     }
   };
 
+  let indexedSentences: MergedAsrSentence[] | undefined;
+  let prefixEnds = new Float64Array();
+  const sentencesInWindow = (rows: MergedAsrSentence[], start: number, end: number) => {
+    if (indexedSentences !== rows) {
+      indexedSentences = rows;
+      let max = -Infinity;
+      prefixEnds = Float64Array.from(rows, row => max = Math.max(max, row.endMs));
+    }
+    let lo = 0, hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (prefixEnds[mid] < start) lo = mid + 1;
+      else hi = mid;
+    }
+    const result: MergedAsrSentence[] = [];
+    for (; lo < rows.length && rows[lo].startMs < end; lo++) {
+      const row = rows[lo];
+      if (row.endMs > start || row.startMs === start) result.push(row);
+    }
+    return result;
+  };
+
+  const pendingTranslations = new Map<string, Promise<void>>();
   const translateWindowByIndex = async (
     windowIndex: number,
     gen: number,
@@ -984,14 +977,6 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
       return false;
     }
 
-    const s = state as typeof state & {
-      mergedSentences?: MergedAsrSentence[];
-      mergedSentencesSource?: AsrRawSegment[] | null;
-      translatedSentenceKeys?: Set<string>;
-      targetLanguage?: string;
-      cachedSubtitlesConfig?: SettingsSnapshotPayload['runtimeSettings']['subtitles'];
-    };
-
     let sub = prefetchedSub;
     if (!sub) {
       const snapResp = await sendWufRuntimeMessage<SettingsSnapshotPayload>({
@@ -1000,9 +985,9 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
       if (!snapResp.ok || !state.active || gen !== state.sessionGen) return false;
       sub = snapResp.data.runtimeSettings.subtitles;
     }
-    s.cachedSubtitlesConfig = sub;
+    state.cachedSubtitlesConfig = sub;
     if (sub.targetLanguage) {
-      s.targetLanguage = sub.targetLanguage;
+      state.targetLanguage = sub.targetLanguage;
     }
 
     if (sub?.engine === 'openai-compat-local' || sub?.engine === 'google-translate') {
@@ -1013,92 +998,71 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
     const windowStartMs = windowIndex * windowMs;
     const windowEndMs = windowStartMs + windowMs;
 
-    if (!Array.isArray(s.mergedSentences) || s.mergedSentencesSource !== state.rawSegments) {
-      s.mergedSentences = heuristicMergeAsr(state.rawSegments, state.sourceLanguage);
-      s.mergedSentencesSource = state.rawSegments;
+    if (state.translatedWindows.has(windowIndex) || state.translatingWindows.has(windowIndex)) return false;
+    if (state.mergedSentencesSource !== state.rawSegments) {
+      state.mergedSentences = heuristicMergeAsr(state.rawSegments, state.sourceLanguage);
+      state.mergedSentencesSource = state.rawSegments;
     }
-    if (!s.translatedSentenceKeys) {
-      s.translatedSentenceKeys = new Set<string>();
+    const required = new Map<string, MergedAsrSentence>();
+    for (const row of sentencesInWindow(state.mergedSentences, windowStartMs, windowEndMs)) {
+      const key = `${row.startMs}:${row.text}`;
+      if (!state.translatedSentenceKeys.has(key) && !hasDisplayCue(state.displayCues, row.startMs, row.text)) {
+        required.set(key, row);
+      }
     }
-
-    const getBounds = (sentence: MergedAsrSentence) => {
-      const startMs = sentence.startMs ?? sentence.sourceSegs?.[0]?.startMs ?? 0;
-      const lastSeg = sentence.sourceSegs?.[sentence.sourceSegs.length - 1];
-      const endMs =
-        sentence.endMs ??
-        lastSeg?.endMs ??
-        (lastSeg ? lastSeg.startMs + 1500 : startMs + 1500);
-      return { startMs, endMs };
-    };
-
-    const windowSentences = s.mergedSentences.filter((sentence) => {
-      const { startMs, endMs } = getBounds(sentence);
-      return (
-        (endMs > windowStartMs || (endMs === startMs && startMs >= windowStartMs)) &&
-        startMs < windowEndMs
-      );
-    });
-
-    if (windowSentences.length === 0) {
-      state.translatedWindows.add(windowIndex);
-      return true;
+    const jobs = new Set<Promise<void>>();
+    const owned: string[] = [];
+    for (const key of required.keys()) {
+      const job = pendingTranslations.get(`${gen}:${key}`);
+      if (job) jobs.add(job);
+      else owned.push(key);
     }
-
-    const pendingSentences = windowSentences.filter((sentence) => {
-      const { startMs } = getBounds(sentence);
-      const key = `${startMs}:${sentence.text}`;
-      return (
-        !s.translatedSentenceKeys!.has(key) &&
-        !state.displayCues?.some((c) => c.startMs === startMs && c.sourceText === sentence.text)
-      );
-    });
-
-    if (pendingSentences.length === 0) {
-      state.translatedWindows.add(windowIndex);
-      return true;
-    }
-
-    state.translatingWindows.add(windowIndex);
-
-    try {
-      const markTranslated = (sentence: MergedAsrSentence) => {
-        const { startMs } = getBounds(sentence);
-        s.translatedSentenceKeys!.add(`${startMs}:${sentence.text}`);
-      };
-
+    const translate = async () => {
       const response = await sendWufRuntimeMessage<TranslationResponse>({
         type: 'wuf:translate-text',
         request: {
-          texts: pendingSentences.map(sentence => sentence.text), targetLanguage: sub.targetLanguage,
+          texts: owned.map(key => required.get(key)!.text), targetLanguage: sub.targetLanguage,
           sourceLanguage: state.sourceLanguage,
           engine: sub.engine, purpose: 'subtitle',
           modelOverride: sub.customModelOverride || undefined,
         },
       });
-      if (!response.ok || !state.active || gen !== state.sessionGen) return false;
-      pendingSentences.forEach((sentence, index) => {
-        if (response.data.intentionalEmpty?.includes(index)) {
-          markTranslated(sentence);
-          return;
+      if (!response.ok || !state.active || gen !== state.sessionGen) return;
+      const empty = new Set(response.data.intentionalEmpty);
+      owned.forEach((key, index) => {
+        if (!empty.has(index)) {
+          const translation = response.data.translations[index];
+          if (!translation?.trim()) return;
+          appendSentenceCues(required.get(key)!, translation);
         }
-        const translation = response.data.translations[index];
-        if (translation) {
-          markTranslated(sentence);
-          appendSentenceCues(sentence, translation);
-        }
+        state.translatedSentenceKeys.add(key);
       });
+    };
+
+    state.translatingWindows.add(windowIndex);
+    try {
+      if (owned.length) {
+        const job = translate().finally(() => {
+          for (const key of owned) pendingTranslations.delete(`${gen}:${key}`);
+        });
+        for (const key of owned) pendingTranslations.set(`${gen}:${key}`, job);
+        jobs.add(job);
+      }
+      if (jobs.size) await Promise.all(jobs);
+      if (!state.active || gen !== state.sessionGen) return false;
+      for (const key of required.keys()) if (!state.translatedSentenceKeys.has(key)) return false;
       state.translatedWindows.add(windowIndex);
       return true;
     } finally {
-      state.translatingWindows.delete(windowIndex);
+      if (gen === state.sessionGen) state.translatingWindows.delete(windowIndex);
     }
   };
 
-  let aheadOfTimeWorkerRunning = false;
+  let aheadOfTimeWorkerGen: number | undefined;
 
   const triggerAheadOfTimeWorker = async (currentSec: number) => {
     if (
-      aheadOfTimeWorkerRunning ||
+      aheadOfTimeWorkerGen === state.sessionGen ||
       !state.active ||
       state.nativePassthrough ||
       state.openccOnly ||
@@ -1107,14 +1071,14 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
     ) {
       return;
     }
-    aheadOfTimeWorkerRunning = true;
     const myGen = state.sessionGen;
+    aheadOfTimeWorkerGen = myGen;
 
     try {
       const snapResp = await sendWufRuntimeMessage<SettingsSnapshotPayload>({
         type: 'wuf:get-settings',
       });
-      if (!snapResp.ok) return;
+      if (!snapResp.ok || !state.active || myGen !== state.sessionGen) return;
       applySettingsSnapshot(snapResp.data);
       const sub = snapResp.data.runtimeSettings.subtitles;
       if (sub.engine === 'openai-compat-local' || sub.engine === 'google-translate') {
@@ -1138,12 +1102,8 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
           if (!state.translatedWindows.has(wIdx) && !state.translatingWindows.has(wIdx)) {
             const wStart = wIdx * windowMs;
             const wEnd = wStart + windowMs;
-            const hasPendingSentences = state.mergedSentences.some(
-              s =>
-                (s.endMs > wStart || (s.endMs === s.startMs && s.startMs >= wStart)) &&
-                s.startMs < wEnd &&
-                !state.translatedSentenceKeys.has(`${s.startMs}:${s.text}`),
-            );
+            const hasPendingSentences = sentencesInWindow(state.mergedSentences, wStart, wEnd)
+              .some(s => !state.translatedSentenceKeys.has(`${s.startMs}:${s.text}`));
             if (hasPendingSentences) {
               candidateWin = wIdx;
               break;
@@ -1165,7 +1125,7 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
         await new Promise(r => setTimeout(r, 50));
       }
     } finally {
-      aheadOfTimeWorkerRunning = false;
+      if (aheadOfTimeWorkerGen === myGen) aheadOfTimeWorkerGen = undefined;
     }
   };
 
@@ -1404,70 +1364,48 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
     openccConvertingGen = 0;
   };
 
-  const enterNativePassthrough = (
-    track: CaptionTrackInfo,
-    awaitingSwitch: boolean = false,
-    alreadyReceived: boolean = false,
-  ) => {
-    clearNativeNoticeTimer();
-    state.pendingNativeResolution = false;
-    state.nativePassthrough = true;
-    state.openccOnly = false;
-    nativeTrackLock = {
-      languageCode: track.languageCode,
-      isAsr: isAsrTrack(track),
-      mode: 'passthrough',
-      awaitingSwitch: awaitingSwitch && !alreadyReceived,
-      received: alreadyReceived || !awaitingSwitch,
-      lockedAtMs: getMonotonicNow(),
-    };
-    state.displayCues = [];
-    state.translatedWindows.clear();
+  const invalidateSubtitleWork = (keepCompleted = false) => {
+    state.sessionGen++;
+    pendingTranslations.clear();
     state.translatingWindows.clear();
-    state.translatedSentenceKeys.clear();
-    boundSessionGen = 0;
-    openccConvertedGen = 0;
-    openccConvertingGen = 0;
+    if (!keepCompleted) {
+      state.displayCues = [];
+      state.translatedWindows.clear();
+      state.translatedSentenceKeys.clear();
+    }
+    boundSessionGen = openccConvertedGen = openccConvertingGen = 0;
+    sessionTerminalErrorText = null;
+    deferredWorkerCallbacks.length = 0;
     subtitleWorker.stop();
     clearCueBoundaryTimer();
     clearWaitingStatusTimer();
-    toggleSubtitlesActiveClasses(false);
-    const overlay = ensureOverlayElement();
-    if (overlay) overlay.clear();
-    const isZh = /^zh(?:[-_]|$)/i.test(track.languageCode || '');
-    showBriefNativeNotice(isZh ? '已使用原生中文字幕（略過 AI 翻譯）' : '已使用原生字幕（略過 AI 翻譯）');
   };
 
-  const enterOpenccOnlyMode = (
-    track: CaptionTrackInfo,
-    awaitingSwitch: boolean = false,
-    alreadyReceived: boolean = false,
+  const enterNativeMode = (
+    track: CaptionTrackInfo, opencc: boolean, awaitingSwitch: boolean, alreadyReceived: boolean,
   ) => {
     clearNativeNoticeTimer();
     state.pendingNativeResolution = false;
-    state.nativePassthrough = false;
-    state.openccOnly = true;
+    state.nativePassthrough = !opencc;
+    state.openccOnly = opencc;
+    const waiting = awaitingSwitch && !alreadyReceived;
     nativeTrackLock = {
       languageCode: track.languageCode,
       isAsr: isAsrTrack(track),
-      mode: 'opencc-only',
-      awaitingSwitch: awaitingSwitch && !alreadyReceived,
-      received: alreadyReceived || !awaitingSwitch,
+      mode: opencc ? 'opencc-only' : 'passthrough',
+      awaitingSwitch: waiting,
+      received: !waiting,
       lockedAtMs: getMonotonicNow(),
     };
-    state.displayCues = [];
-    state.translatedWindows.clear();
-    state.translatingWindows.clear();
-    state.translatedSentenceKeys.clear();
-    boundSessionGen = 0;
-    openccConvertedGen = 0;
-    openccConvertingGen = 0;
-    subtitleWorker.stop();
-    clearWaitingStatusTimer();
-    toggleSubtitlesActiveClasses(true);
-    if (state.rawSegments.length > 0) {
-      void runOpenccOnlyConversion(state.sessionGen);
+    invalidateSubtitleWork();
+    toggleSubtitlesActiveClasses(opencc);
+    if (opencc) {
+      if (state.rawSegments.length) void runOpenccOnlyConversion(state.sessionGen);
+      return;
     }
+    ensureOverlayElement()?.clear();
+    const isZh = /^zh(?:[-_]|$)/i.test(track.languageCode || '');
+    showBriefNativeNotice(isZh ? '已使用原生中文字幕（略過 AI 翻譯）' : '已使用原生字幕（略過 AI 翻譯）');
   };
 
   const requestSubtitleWork = (): void => {
@@ -1530,19 +1468,11 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
 
   const disableYouTubeSubtitles = () => {
     state.active = false;
-    state.sessionGen++;
-    boundSessionGen = 0;
-    openccConvertedGen = 0;
-    openccConvertingGen = 0;
-    sessionTerminalErrorText = null;
+    invalidateSubtitleWork(true);
     activationAtMs = null;
     seekAtMs = null;
     lastTlangRecoveryKey = null;
     resetNativeMode();
-    deferredWorkerCallbacks.length = 0;
-    subtitleWorker.stop();
-    clearCueBoundaryTimer();
-    clearWaitingStatusTimer();
     toggleSubtitlesActiveClasses(false);
     ensureNativeCaptionsEnabled(false);
     hideCaptionStatus();
@@ -1566,24 +1496,16 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
   const resetCaptionBuffers = (nextVideoId: string) => {
     state.videoId = nextVideoId;
     state.rawSegments = [];
+    indexedSentences = undefined;
+    prefixEnds = new Float64Array();
     state.mergedSentences = [];
     state.mergedSentencesSource = null;
     currentWorkerSentences = [];
-    state.displayCues = [];
-    state.translatedWindows.clear();
-    state.translatingWindows.clear();
-    state.translatedSentenceKeys.clear();
-    state.sessionGen++;
-    boundSessionGen = 0;
-    openccConvertedGen = 0;
-    openccConvertingGen = 0;
-    sessionTerminalErrorText = null;
+    workerSource = null;
+    lookupActive = createActiveSentenceLookup(currentWorkerSentences);
+    invalidateSubtitleWork();
     captionsReadyAtMs = null;
     seekAtMs = null;
-    deferredWorkerCallbacks.length = 0;
-    subtitleWorker.stop();
-    clearCueBoundaryTimer();
-    clearWaitingStatusTimer();
     if (!nativeNoticeActive) {
       hideCaptionStatus();
     }
@@ -1841,11 +1763,7 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
             alreadyReceived: boolean = false,
           ) => {
             if (!state.active) return;
-            if (mode === 'opencc-if-enabled' && state.openccEnabled) {
-              enterOpenccOnlyMode(track, isAwaitingSwitch, alreadyReceived);
-            } else {
-              enterNativePassthrough(track, isAwaitingSwitch, alreadyReceived);
-            }
+            enterNativeMode(track, mode === 'opencc-if-enabled' && state.openccEnabled, isAwaitingSwitch, alreadyReceived);
           };
 
           if (nativeMode === 'opencc-if-enabled' && !state.cachedSubtitlesConfig) {
@@ -1853,7 +1771,7 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
             const videoIdAtChoice = state.videoId;
             const resSeq = ++pendingNativeResolutionSeq;
             state.pendingNativeResolution = true;
-            subtitleWorker.stop();
+            invalidateSubtitleWork();
             nativeTrackLock = {
               languageCode: targetTrack.languageCode,
               isAsr: isAsrTrack(targetTrack),
@@ -1958,18 +1876,9 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
 
           // Subtitle-relevant configuration changed -> invalidate old cues and start a larger generation
           settingsSynchronizing = false;
-          sessionTerminalErrorText = null;
-          deferredWorkerCallbacks.length = 0;
           const wasNativeMode = state.nativePassthrough || state.openccOnly;
           resetNativeMode();
-          state.displayCues = [];
-          state.translatedWindows.clear();
-          state.translatingWindows.clear();
-          state.translatedSentenceKeys.clear();
-          state.sessionGen += 1;
-          boundSessionGen = 0;
-          subtitleWorker.stop();
-          clearWaitingStatusTimer();
+          invalidateSubtitleWork();
           toggleSubtitlesActiveClasses(true);
           const video = getActiveVideo();
           if (wasNativeMode) {
@@ -2120,21 +2029,11 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
       btn.style.justifyContent = 'center';
       btn.setAttribute('aria-label', 'WUF AI 字幕翻譯 (Alt+C)');
 
-      const active = state.active === true;
-      btn.setAttribute('data-active', active ? 'true' : 'false');
-      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-      btn.title = active ? '點擊關閉 WUF AI 字幕翻譯 (Alt+C)' : '點擊開啟 WUF AI 字幕翻譯 (Alt+C)';
-
       btn.innerHTML = `
         <svg class="__wuf_yt_icon" viewBox="0 0 24 24" width="22" height="22">
           ${_WUF_YT_ICON_SVG}
         </svg>
       `;
-
-      const offGroup = btn.querySelector('.__wuf_yt_icon_off') as HTMLElement | null;
-      const onGroup = btn.querySelector('.__wuf_yt_icon_on') as HTMLElement | null;
-      if (offGroup) offGroup.style.display = active ? 'none' : 'block';
-      if (onGroup) onGroup.style.display = active ? 'block' : 'none';
 
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -2147,6 +2046,7 @@ export function initYouTubeContentScript(): WufYouTubeNamespace {
       } else {
         rightControls.appendChild(btn);
       }
+      updatePlayerButtonState();
     } finally {
       isInjectingButton = false;
     }

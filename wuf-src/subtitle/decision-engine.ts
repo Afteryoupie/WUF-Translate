@@ -72,12 +72,14 @@ export class SubtitleDecisionEngine {
       /\b[A-Z][A-Z0-9-]*\d[A-Za-z0-9-]*\b/.test(t) &&
       words.length <= 3 &&
       !/\b(?:i|you|we|they|he|she|it|is|are|was|were|have|has|will|can|could|should)\b/i.test(t);
+    targetLang = targetLang.toLowerCase().replaceAll('_', '-');
+    sourceLanguage = sourceLanguage.toLowerCase().replaceAll('_', '-');
     const base = (language: string) => language.split('-')[0];
     const sameLanguage =
       sourceLanguage !== 'auto' &&
       base(sourceLanguage) === base(targetLang) &&
       (!/^zh/.test(targetLang) ||
-        sourceLanguage.toLowerCase() === targetLang.toLowerCase());
+        sourceLanguage === targetLang);
     const matchesScript = /^zh/.test(targetLang)
       ? /[\u3400-\u9fff]/.test(t) && !/[\u3040-\u30ff\uac00-\ud7af]/.test(t)
       : /^ja/.test(targetLang)

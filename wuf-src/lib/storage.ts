@@ -86,115 +86,57 @@ export async function loadSettingsSnapshot(
  * Persists user settings to chrome.storage.sync (strictly free of API keys)
  * and persists API keys exclusively to chrome.storage.local.
  */
-export async function saveSettingsAndSecrets(
+// All mutation messages pass through the background worker. Read the base
+// inside the queue so each patch sees the preceding successful write.
+let mutationTail = Promise.resolve();
+function enqueue<T>(operation: () => Promise<T>): Promise<T> {
+  const result = mutationTail.then(operation);
+  mutationTail = result.then(() => undefined, () => undefined);
+  return result;
+}
+
+async function writeSettings(raw: unknown) {
+  const { settings, warnings } = sanitizeWufSettings(raw, await loadSavedSettings());
+  await getChromeStorage()?.sync?.set({ [SYNC_STORAGE_KEY]: settings, theme: settings.theme });
+  return warnings;
+}
+
+export function saveSettingsAndSecrets(
   settingsPatch?: Partial<WufSettings>,
   apiKeysPatch?: Partial<WufLocalSecrets['providerApiKeys']>,
 ): Promise<SettingsSnapshotPayload> {
-  const storage = getChromeStorage();
-  const currentSaved = await loadSavedSettings();
-  const currentSecrets = await loadLocalSecrets();
+  return enqueue(async () => {
+    if (settingsPatch && typeof settingsPatch === 'object') await writeSettings(settingsPatch);
+    if (apiKeysPatch && typeof apiKeysPatch === 'object') {
+      const secrets = sanitizeLocalSecrets({ providerApiKeys: apiKeysPatch }, await loadLocalSecrets());
+      await getChromeStorage()?.local?.set({ [LOCAL_SECRETS_KEY]: secrets });
+    }
+    return loadSettingsSnapshot();
+  });
+}
 
-  if (settingsPatch && typeof settingsPatch === 'object') {
-    const mergedCandidate: WufSettings = {
-      ...currentSaved,
-      ...settingsPatch,
-      providers: {
-        online: {
-          ...currentSaved.providers.online,
-          ...(settingsPatch.providers?.online ?? {}),
-        },
-        local: {
-          ...currentSaved.providers.local,
-          ...(settingsPatch.providers?.local ?? {}),
-        },
-      },
-      webpage: {
-        ...currentSaved.webpage,
-        ...(settingsPatch.webpage ?? {}),
-      },
-      subtitles: {
-        ...currentSaved.subtitles,
-        ...(settingsPatch.subtitles ?? {}),
-      },
-    };
-    const { settings: cleanSettings } = sanitizeWufSettings(mergedCandidate, currentSaved);
+export function clearAllSettings(): Promise<SettingsSnapshotPayload> {
+  return enqueue(async () => {
+    const storage = getChromeStorage();
     if (storage?.sync) {
-      await storage.sync.set({
-        [SYNC_STORAGE_KEY]: cleanSettings,
-        theme: cleanSettings.theme,
-      });
+      if (storage.sync.clear) await storage.sync.clear();
+      else await storage.sync.remove?.([SYNC_STORAGE_KEY, 'theme']);
+      await storage.sync.set({ [SYNC_STORAGE_KEY]: structuredClone(DEFAULT_SETTINGS), theme: DEFAULT_SETTINGS.theme });
     }
-  }
-
-  if (apiKeysPatch && typeof apiKeysPatch === 'object') {
-    const nextSecrets = sanitizeLocalSecrets(
-      {
-        providerApiKeys: {
-          ...currentSecrets.providerApiKeys,
-          ...apiKeysPatch,
-        },
-      },
-      currentSecrets,
-    );
     if (storage?.local) {
-      await storage.local.set({
-        [LOCAL_SECRETS_KEY]: nextSecrets,
-      });
+      if (storage.local.clear) await storage.local.clear();
+      else await storage.local.remove?.([LOCAL_SECRETS_KEY]);
+      await storage.local.set({ [LOCAL_SECRETS_KEY]: structuredClone(DEFAULT_LOCAL_SECRETS) });
     }
-  }
-
-  return loadSettingsSnapshot();
+    return loadSettingsSnapshot();
+  });
 }
 
-export async function clearAllSettings(): Promise<SettingsSnapshotPayload> {
-  const storage = getChromeStorage();
-  const freshSettings = structuredClone(DEFAULT_SETTINGS);
-  const freshSecrets = structuredClone(DEFAULT_LOCAL_SECRETS);
+export const exportSanitizedSettings = () => enqueue(loadSavedSettings);
 
-  if (storage?.sync) {
-    if (typeof storage.sync.clear === 'function') {
-      await storage.sync.clear();
-    } else if (typeof storage.sync.remove === 'function') {
-      await storage.sync.remove([SYNC_STORAGE_KEY, 'theme']);
-    }
-    await storage.sync.set({
-      [SYNC_STORAGE_KEY]: freshSettings,
-      theme: freshSettings.theme,
-    });
-  }
-
-  if (storage?.local) {
-    if (typeof storage.local.clear === 'function') {
-      await storage.local.clear();
-    } else if (typeof storage.local.remove === 'function') {
-      await storage.local.remove([LOCAL_SECRETS_KEY]);
-    }
-    await storage.local.set({
-      [LOCAL_SECRETS_KEY]: freshSecrets,
-    });
-  }
-
-  return loadSettingsSnapshot();
-}
-
-export async function exportSanitizedSettings(): Promise<WufSettings> {
-  const saved = await loadSavedSettings();
-  const { settings } = sanitizeWufSettings(saved, DEFAULT_SETTINGS);
-  return settings;
-}
-
-export async function importSanitizedSettings(
-  raw: unknown,
-): Promise<{ snapshot: SettingsSnapshotPayload; warnings: string[] }> {
-  const currentSaved = await loadSavedSettings();
-  const { settings: cleanSettings, warnings } = sanitizeWufSettings(raw, currentSaved);
-  const storage = getChromeStorage();
-  if (storage?.sync) {
-    await storage.sync.set({
-      [SYNC_STORAGE_KEY]: cleanSettings,
-      theme: cleanSettings.theme,
-    });
-  }
-  const snapshot = await loadSettingsSnapshot();
-  return { snapshot, warnings };
+export function importSanitizedSettings(raw: unknown) {
+  return enqueue(async () => {
+    const warnings = await writeSettings(raw);
+    return { snapshot: await loadSettingsSnapshot(), warnings };
+  });
 }

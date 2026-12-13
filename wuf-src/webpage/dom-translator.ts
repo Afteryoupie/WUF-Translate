@@ -1,3 +1,5 @@
+import { INLINE_MARKER } from './inline-markers.ts';
+import { partitionBySize, workerCount } from '../lib/batching.ts';
 import type { DisplayMode, TranslationEngineId } from '../types.ts';
 
 export interface WebpageBatchConfig {
@@ -132,22 +134,7 @@ export function extractTranslatableContent(el: HTMLElement): {
   // YouTube attributed strings are framework-owned wrappers, not semantic inline markup.
   // Sending their placeholders to translation models can echo English or corrupt delimiters.
   if (el.id === 'content-text') return { text: (el.textContent || '').trim() };
-  // If element has no child elements, return plain text directly
-  if (el.children.length === 0) {
-    return { text: (el.textContent || '').trim() };
-  }
-
-  // Check if all child elements are inline tags
-  let hasBlockChild = false;
-  for (let i = 0; i < el.children.length; i++) {
-    const child = el.children[i];
-    if (!INLINE_TAG_NAMES.has(child.tagName)) {
-      hasBlockChild = true;
-      break;
-    }
-  }
-
-  if (hasBlockChild) {
+  if (!el.children.length || Array.from(el.children).some(child => !INLINE_TAG_NAMES.has(child.tagName))) {
     return { text: (el.textContent || '').trim() };
   }
 
@@ -192,41 +179,40 @@ export function mountRestoredNodes(
     return;
   }
 
-  const parts = translatedText.split(/(<<<WUF_TAG_\d+>>>[\s\S]*?<<<WUF_END_\d+>>>|<<<WUF_TAG_\d+>>>)/g);
-  for (const part of parts) {
-    if (!part) continue;
-    const wrapped = part.match(/^<<<WUF_TAG_(\d+)>>>([\s\S]*)<<<WUF_END_\1>>>$/);
-    if (wrapped) {
-      const original = tagsMap.get(`<<<WUF_TAG_${wrapped[1]}>>>`);
-      if (original) {
-        const clone = original.cloneNode(false);
-        let sourceCursor: Node = original;
-        let targetCursor: Node = clone;
-        while (sourceCursor.nodeType === 1) {
-          const meaningful = Array.from(sourceCursor.childNodes).filter((child) => {
-            if (child.nodeType === 8) return false;
-            if (child.nodeType === 3) return Boolean(child.textContent?.trim());
-            return true;
-          });
-          if (meaningful.length !== 1 || meaningful[0].nodeType !== 1) break;
-          const only = meaningful[0] as Element;
-          if (!/^(?:STRONG|EM|B|I|U|SMALL|MARK|SPAN)$/u.test(only.tagName)) break;
-          const wrapperClone = only.cloneNode(false);
-          targetCursor.appendChild(wrapperClone);
-          targetCursor = wrapperClone;
-          sourceCursor = only;
-        }
-        targetCursor.textContent = wrapped[2];
-        container.appendChild(clone);
-        continue;
-      }
+  let cursor = 0;
+  for (const match of translatedText.matchAll(INLINE_MARKER)) {
+    const [part, id, inner] = match;
+    if (match.index > cursor) container.appendChild(doc.createTextNode(translatedText.slice(cursor, match.index)));
+    cursor = match.index + part.length;
+    const original = tagsMap.get(`<<<WUF_TAG_${id}>>>`);
+    if (!original || inner === undefined) {
+      container.appendChild(original ? original.cloneNode(true) : doc.createTextNode(part));
+      continue;
     }
-    const original = tagsMap.get(part);
-    container.appendChild(original ? original.cloneNode(true) : doc.createTextNode(part));
+    const clone = original.cloneNode(false);
+    let sourceCursor: Node = original;
+    let targetCursor: Node = clone;
+    while (sourceCursor.nodeType === 1) {
+      const meaningful = Array.from(sourceCursor.childNodes).filter((child) => {
+        if (child.nodeType === 8) return false;
+        if (child.nodeType === 3) return Boolean(child.textContent?.trim());
+        return true;
+      });
+      if (meaningful.length !== 1 || meaningful[0].nodeType !== 1) break;
+      const only = meaningful[0] as Element;
+      if (!/^(?:STRONG|EM|B|I|U|SMALL|MARK|SPAN)$/u.test(only.tagName)) break;
+      const wrapperClone = only.cloneNode(false);
+      targetCursor.appendChild(wrapperClone);
+      targetCursor = wrapperClone;
+      sourceCursor = only;
+    }
+    targetCursor.textContent = inner;
+    container.appendChild(clone);
   }
+  if (cursor < translatedText.length) container.appendChild(doc.createTextNode(translatedText.slice(cursor)));
 }
 
-export function collectTranslatableUnits(root: ParentNode): WebpageTranslateUnit[] {
+export function collectTranslatableUnits(root: ParentNode, incremental = false): WebpageTranslateUnit[] {
   const nodes = Array.from(root.querySelectorAll<HTMLElement>(TRANSLATABLE_SELECTOR));
   const units: WebpageTranslateUnit[] = [];
 
@@ -239,6 +225,7 @@ export function collectTranslatableUnits(root: ParentNode): WebpageTranslateUnit
       el.removeAttribute('data-wuf-translated');
       renderedDom.delete(el);
     }
+    if (incremental && el.hasAttribute('data-wuf-translated')) continue;
     if (!isTranslatableElement(el)) continue;
     // Skip container elements that contain other translatable block children
     const nested = el.querySelector(TRANSLATABLE_SELECTOR);
@@ -262,35 +249,9 @@ export function partitionWebpageBatches(
   units: WebpageTranslateUnit[],
   config: WebpageBatchConfig,
 ): WebpageBatch[] {
-  const batches: WebpageBatch[] = [];
-  let current: WebpageTranslateUnit[] = [];
-  let currentChars = 0;
-  let isFirstBatch = true;
-
-  for (const unit of units) {
-    const unitLimit = isFirstBatch ? config.firstBatchUnits : config.webBatchUnits;
-    const charLimit = isFirstBatch ? config.firstBatchChars : config.webBatchChars;
-    const len = unit.sourceText.length;
-
-    if (
-      current.length > 0 &&
-      (current.length >= unitLimit || currentChars + len > charLimit)
-    ) {
-      batches.push({ units: current, isFirstBatch });
-      current = [];
-      currentChars = 0;
-      isFirstBatch = false;
-    }
-
-    current.push(unit);
-    currentChars += len;
-  }
-
-  if (current.length > 0) {
-    batches.push({ units: current, isFirstBatch });
-  }
-
-  return batches;
+  return partitionBySize(units, unit => unit.sourceText.length,
+    config.firstBatchUnits, config.firstBatchChars, config.webBatchUnits, config.webBatchChars,
+  ).map((units, index) => ({ units, isFirstBatch: index === 0 }));
 }
 
 export function applyTranslationToElement(
@@ -300,9 +261,9 @@ export function applyTranslationToElement(
   displayMode: DisplayMode,
   doc: Document = el.ownerDocument,
   tagsMap?: Map<string, Node>,
-): void {
+): boolean {
   const cleanTranslation = (translatedText || '').trim();
-  if (!cleanTranslation) return;
+  if (!cleanTranslation) return false;
 
   restoreYouTubeTitle(el);
   // YouTube holds references to the original title's custom elements. Replacing
@@ -325,13 +286,13 @@ export function applyTranslationToElement(
       translation.style[property] = computed?.[property] || 'inherit';
     }
     translation.style.margin = '0.35em 0';
-    if (!el.insertAdjacentElement('afterend', translation)) return;
+    if (!el.insertAdjacentElement('afterend', translation)) return false;
     youtubeTitles.set(el, { translation,
       display: el.style.getPropertyValue('display'), priority: el.style.getPropertyPriority('display') });
     if (displayMode === 'monolingual') el.style.setProperty('display', 'none', 'important');
     el.setAttribute('data-wuf-translated', displayMode);
     renderedDom.set(el, domSignature(el));
-    return;
+    return true;
   }
 
   // Clean up any previous injection on this element first
@@ -351,7 +312,7 @@ export function applyTranslationToElement(
     clearElementChildren(el);
     mountRestoredNodes(el, cleanTranslation, tagsMap, doc);
     renderedDom.set(el, domSignature(el));
-    return;
+    return true;
   }
 
   // Bilingual mode: keep original and append a distinct bilingual block
@@ -379,6 +340,7 @@ export function applyTranslationToElement(
   mountRestoredNodes(badge, cleanTranslation, tagsMap, doc);
   el.appendChild(badge);
   renderedDom.set(el, domSignature(el));
+  return true;
 }
 
 export function restoreTranslatedDom(root: ParentNode): number {
@@ -410,19 +372,19 @@ export function restoreTranslatedDom(root: ParentNode): number {
   return restored;
 }
 
+interface DomTranslationConfig {
+  engine: TranslationEngineId;
+  targetLanguage: string;
+  modelOverride?: string;
+  displayMode: DisplayMode;
+  batchConfig: WebpageBatchConfig;
+}
+
 export interface DomTranslatorOptions {
   root: ParentNode;
   doc?: Document;
-  translateBatch: (
-    texts: string[],
-    signal: AbortSignal,
-  ) => Promise<string[]>;
-  getConfig: () => Promise<{
-    engine: TranslationEngineId;
-    targetLanguage: string;
-    displayMode: DisplayMode;
-    batchConfig: WebpageBatchConfig;
-  }>;
+  translateBatch: (texts: string[], signal: AbortSignal, config: DomTranslationConfig) => Promise<string[]>;
+  getConfig: () => Promise<DomTranslationConfig>;
   onProgress?: (completed: number, total: number, active: boolean) => void;
   onStateChange?: (translated: boolean) => void;
 }
@@ -438,7 +400,6 @@ export class WufDomTranslator {
     this.onProgress?.(this.completedUnits, this.totalUnits, this.translating);
   }
 
-  private cache = new Map<string, string>();
   private spaObserver: MutationObserver | null = null;
   private pendingIncremental = false;
   private spaDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -498,68 +459,19 @@ export class WufDomTranslator {
     if (typeof MutationObserver === 'undefined' || !this.root) return;
 
     this.spaObserver = new MutationObserver(mutations => {
-      let hasAddedTranslatable = false;
-      for (const m of mutations) {
-        if (m.type === 'attributes') {
-          const el = m.target as HTMLElement;
-          const hasNested =
-            typeof el?.querySelector === 'function' &&
-            Boolean(el.querySelector(TRANSLATABLE_SELECTOR));
-          if (
-            el &&
-            el.nodeType === 1 &&
-            !el.closest?.('[data-wuf-injected="true"], .wuf-bilingual-translation') &&
-            (isTranslatableElement(el) || hasNested)
-          ) {
-            hasAddedTranslatable = true;
-            break;
-          }
-          continue;
-        }
-        if (m.type === 'characterData') {
-          const parent = m.target.parentElement;
-          if (
-            parent &&
-            !parent.closest?.('[data-wuf-injected="true"], .wuf-bilingual-translation') &&
-            parent.closest?.(TRANSLATABLE_SELECTOR)
-          ) {
-            hasAddedTranslatable = true;
-            break;
-          }
-          continue;
-        }
-        for (let i = 0; i < m.addedNodes.length; i++) {
-          const node = m.addedNodes[i];
-          if (node.nodeType === 1) {
-            const el = node as HTMLElement;
-            if (
-              el.getAttribute?.('data-wuf-injected') === 'true' ||
-              el.closest?.('[data-wuf-injected="true"], .wuf-bilingual-translation')
-            ) {
-              continue;
-            }
-            const hasNested =
-              typeof el.querySelector === 'function' &&
-              Boolean(el.querySelector(TRANSLATABLE_SELECTOR));
-            const insideTranslatable = Boolean(el.closest?.(TRANSLATABLE_SELECTOR));
-            if (isTranslatableElement(el) || hasNested || insideTranslatable) {
-              hasAddedTranslatable = true;
-              break;
-            }
-          } else if (node.nodeType === 3 && (node.textContent || '').trim().length >= 2) {
-            const parent = node.parentElement;
-            if (
-              parent &&
-              !parent.closest?.('[data-wuf-injected="true"], .wuf-bilingual-translation') &&
-              parent.closest?.(TRANSLATABLE_SELECTOR)
-            ) {
-              hasAddedTranslatable = true;
-              break;
-            }
-          }
-        }
-        if (hasAddedTranslatable) break;
-      }
+      const relevant = (node: Node, attributes = false): boolean => {
+        const el = node.nodeType === 1 ? node as HTMLElement : node.parentElement;
+        if (!el || el.closest?.('[data-wuf-injected="true"], .wuf-bilingual-translation')) return false;
+        if (!attributes && el.closest?.(TRANSLATABLE_SELECTOR)) return true;
+        return node.nodeType === 1 && (Boolean(el.querySelector?.(TRANSLATABLE_SELECTOR)) || isTranslatableElement(el));
+      };
+      const hasAddedTranslatable = mutations.some(m => {
+        if (m.type === 'attributes') return relevant(m.target, true);
+        if (m.type === 'characterData') return relevant(m.target);
+        return Array.from(m.addedNodes).some(node =>
+          (node.nodeType === 1 || (node.nodeType === 3 && (node.textContent || '').trim().length >= 2)) &&
+          relevant(node));
+      });
 
       if (hasAddedTranslatable) {
         if (this.spaDebounceTimer) clearTimeout(this.spaDebounceTimer);
@@ -619,8 +531,7 @@ export class WufDomTranslator {
     try {
       const cfg = await this.getConfigFn();
       if (controller.signal.aborted) return;
-      const units = collectTranslatableUnits(this.root).filter(u =>
-        !options.incremental || !u.element.hasAttribute('data-wuf-translated'));
+      const units = collectTranslatableUnits(this.root, options.incremental);
       if (units.length === 0) {
         this.translating = false;
         if (!options.incremental && options.translateOnly && options.force) {
@@ -630,74 +541,44 @@ export class WufDomTranslator {
         }
         return;
       }
-      this.totalUnits = options.incremental ? this.totalUnits + units.length : units.length;
-      if (!options.incremental) this.completedUnits = 0;
+      this.totalUnits = this.completedUnits + units.length;
       this.startSpaObserver();
       progressStarted = true;
       this.reportProgress();
 
-      const batches = partitionWebpageBatches(units, cfg.batchConfig);
-      const concurrency = Math.max(1, cfg.batchConfig.webConcurrency);
+      // Share provider work only within this config snapshot. Each DOM copy
+      // keeps its own source signature and inline nodes for restoration.
+      const copies = new Map<string, WebpageTranslateUnit[]>();
+      for (const unit of units) {
+        const group = copies.get(unit.sourceText);
+        if (group) group.push(unit);
+        else copies.set(unit.sourceText, [unit]);
+      }
+      const batches = partitionWebpageBatches(Array.from(copies.values(), group => group[0]), cfg.batchConfig);
       let cursor = 0;
       const failures: unknown[] = [];
 
       const runBatch = async (batch: WebpageBatch) => {
         if (controller.signal.aborted) return;
-        const uncachedIndices: number[] = [];
-        const uncachedTexts: string[] = [];
-        const resolved = new Array<string>(batch.units.length);
-
-        batch.units.forEach((u, idx) => {
-          const cacheKey = `${cfg.engine}:${cfg.targetLanguage}:${u.sourceText}`;
-          const hit = this.cache.get(cacheKey);
-          if (hit !== undefined) {
-            resolved[idx] = hit;
-          } else {
-            uncachedIndices.push(idx);
-            uncachedTexts.push(u.sourceText);
-          }
-        });
-
-        if (uncachedTexts.length > 0) {
-          const translations = await this.translateBatchFn(
-            uncachedTexts,
-            controller.signal,
-          );
-          if (controller.signal.aborted) return;
-          uncachedIndices.forEach((unitIdx, i) => {
-            const tr = translations[i] ?? '';
-            resolved[unitIdx] = tr;
-            if (tr.trim()) {
-              const key = `${cfg.engine}:${cfg.targetLanguage}:${batch.units[unitIdx].sourceText}`;
-              this.cache.set(key, tr);
-            }
-          });
-        }
-
+        const texts = batch.units.map(unit => unit.sourceText);
+        const resolved = await this.translateBatchFn(texts, controller.signal, cfg);
         if (controller.signal.aborted) return;
-        if (resolved.some(text => !text?.trim())) {
+        if (resolved.length !== texts.length || texts.some((_, i) => !resolved[i]?.trim())) {
           throw new Error('翻譯服務回傳空白或不完整的譯文，請重試。');
         }
         let applied = 0;
-        batch.units.forEach((u, idx) => {
-          if (u.element.isConnected === false ||
-              (u.sourceDom !== undefined && domSignature(u.element) !== u.sourceDom)) return;
-          const tr = resolved[idx];
-          if (tr) {
-            applyTranslationToElement(
-              u.element,
-              u.sourceText,
-              tr,
-              cfg.displayMode,
-              this.doc,
-              u.tagsMap,
-            );
-            applied++;
+        batch.units.forEach(({ sourceText }, i) => {
+          for (const unit of copies.get(sourceText)!) {
+            const { element, sourceDom, tagsMap } = unit;
+            if (element.isConnected === false || domSignature(element) !== sourceDom) {
+              this.totalUnits--;
+              continue;
+            }
+            if (applyTranslationToElement(element, sourceText, resolved[i], cfg.displayMode, this.doc, tagsMap)) applied++;
+            else this.totalUnits--;
           }
         });
-        // Removed or replaced DOM is no longer part of this translation queue.
-        this.totalUnits -= batch.units.length - applied;
-        this.completedUnits = Math.min(this.totalUnits, this.completedUnits + applied);
+        this.completedUnits += applied;
         if (applied > 0 && !this.translated) {
           this.translated = true;
           this.onStateChange?.(true);
@@ -712,7 +593,7 @@ export class WufDomTranslator {
       }
 
       const workers = Array.from(
-        { length: Math.min(concurrency, Math.max(0, batches.length - cursor)) },
+        { length: workerCount(cfg.batchConfig.webConcurrency, batches.length - cursor) },
         async () => {
           while (cursor < batches.length && !controller.signal.aborted) {
             const idx = cursor++;

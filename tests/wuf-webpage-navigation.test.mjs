@@ -26,7 +26,8 @@ class Element {
   remove() {}
 }
 
-function harness({ delayed = false, auto = false, sticky = false, initialSticky = false, navType = 'reload' } = {}) {
+function harness({ extra = [], delayed = false, auto = false, sticky = false, initialSticky = false, navType = 'reload' } = {}) {
+  let settingsReads = 0;
   let listener;
   let resolveTranslation;
   let stickyActive = initialSticky;
@@ -40,7 +41,7 @@ function harness({ delayed = false, auto = false, sticky = false, initialSticky 
     return element;
   };
   const makeRoot = () => ({ querySelectorAll(selector) {
-    if (selector.includes('p, h1')) return [title];
+    if (selector.includes('p, h1')) return [title, ...extra];
     if (selector === '[data-wuf-injected="true"]') return translation ? [translation] : [];
     if (selector === '[data-wuf-translated]') return title.hasAttribute('data-wuf-translated') ? [title] : [];
     return [];
@@ -58,7 +59,7 @@ function harness({ delayed = false, auto = false, sticky = false, initialSticky 
     performance: { getEntriesByType: () => [{ type: navType }] },
     MutationObserver: class { constructor(callback) { this.callback = callback; observers.push(this); } observe() {} disconnect() { this.disconnected = true; } },
     chrome: { runtime: { onMessage: { addListener: fn => { listener = fn; } }, sendMessage: async message => {
-      if (message.type === 'wuf:get-settings') return { ok: true, data: settings };
+      if (message.type === 'wuf:get-settings') { settingsReads++; return { ok: true, data: settings }; }
       if (message.type === 'wuf:set-page-translated') states.push(message.translated);
       if (message.type === 'wuf:sticky-set') { stickyActive = true; return { ok: true, data: { success: true } }; }
       if (message.type === 'wuf:sticky-clear') { stickyActive = false; return { ok: true, data: { success: true } }; }
@@ -71,7 +72,7 @@ function harness({ delayed = false, auto = false, sticky = false, initialSticky 
       return { ok: true, data: {} };
     } } },
   });
-  return { title, requests, states, observers,
+  return { title, requests, states, observers, settingsReads: () => settingsReads,
     isSticky: () => stickyActive,
     visibleTitle: () => title.style.getPropertyValue('display') === 'none' ? translation?.textContent : title.textContent,
     message: message => new Promise(resolve => listener(message, {}, resolve)),
@@ -283,4 +284,16 @@ test('YouTube Shorts route binds to ytd-shorts instead of hidden ytd-watch-flexy
 
   assert.deepEqual(requests, [['First Shorts comment'], ['Second Shorts comment']]);
   assert.equal(injectedBadge?.textContent, '第二則短片留言');
+});
+
+test('one settings snapshot serves an entire YouTube comment queue', async () => {
+  for (const count of [0, 3, 300]) {
+    const extra = Array.from({length: count}, (_, i) => new Element('Comment ' + i));
+    const h = harness({ extra });
+    await tick();
+    const before = h.settingsReads();
+    await h.message({ type: 'wuf:translate-page' });
+    assert.equal(h.requests.length, count + 1);
+    assert.equal(h.settingsReads() - before, 1);
+  }
 });

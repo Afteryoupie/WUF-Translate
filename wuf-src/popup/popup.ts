@@ -9,7 +9,7 @@ import type {
 import { applyI18nToDom, resolveUiLocale, t } from '../i18n/index.ts';
 import { sendWufRuntimeMessage } from '../lib/runtime-client.ts';
 import { resolveSavedModelId, type LocalModelEntry } from '../lib/watchdog-client.ts';
-import { applyThemeMode } from '../ui/theme-init.ts';
+import { applyThemeMode, resolveEffectiveTheme } from '../ui/theme-init.ts';
 
 function shortModel(name: string): string {
   if (!name) return '';
@@ -444,10 +444,7 @@ export async function initPopup(): Promise<void> {
   themeToggle?.addEventListener('click', async () => {
     if (!currentSnapshot) return;
     const currentTheme = currentSnapshot.savedSettings.theme;
-    const isDark =
-      currentTheme === 'dark' ||
-      (currentTheme === 'system' &&
-        globalThis.matchMedia?.('(prefers-color-scheme: dark)').matches);
+    const isDark = resolveEffectiveTheme(currentTheme) === 'dark';
     const next: ThemeMode = isDark ? 'light' : 'dark';
     applyThemeMode(next);
     await saveSettings({ theme: next });

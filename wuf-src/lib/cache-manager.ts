@@ -4,7 +4,7 @@
  * Implements a dual-layer cache architecture:
  * - L1: Memory LRU cache (fastest lookup, default capacity: 500 items).
  * - L2: IndexedDB persistent cache (retains translations across sessions).
- * - Key computation: SHA-256(sourceLang:targetLang:engine:model:text).
+ * - Key computation: SHA-256 of a JSON tuple.
  * - Supports TTL expiration (default 7 days) and graceful fallback if IndexedDB is unavailable.
  */
 
@@ -46,32 +46,29 @@ const DB_NAME = 'wuf_cache_db';
 const DB_VERSION = 1;
 const STORE_NAME = 'translations';
 
-export async function computeCacheKey(params: CacheLookupParams): Promise<string> {
+function memoryKey(params: CacheLookupParams): string {
   const sourceLang = (params.sourceLang || 'auto').trim().toLowerCase();
   const targetLang = (params.targetLang || 'zh-TW').trim().toLowerCase();
   const engine = (params.engine || '').trim().toLowerCase();
-  const model = (params.model || '').trim().toLowerCase();
+  const model = (params.model || '').trim();
   const text = params.text || '';
 
-  const rawKey = `${sourceLang}:${targetLang}:${engine}:${model}:${text}`;
-  const encoder = new TextEncoder();
-  const data = encoder.encode(rawKey);
+  return JSON.stringify([sourceLang, targetLang, engine, model, text]);
+}
 
-  if (globalThis.crypto?.subtle?.digest) {
-    const hashBuffer = await globalThis.crypto.subtle.digest('SHA-256', data);
-    return Array.from(new Uint8Array(hashBuffer))
-      .map(b => b.toString(16).padStart(2, '0'))
-      .join('');
-  }
+export function computeCacheKey(params: CacheLookupParams): Promise<string> {
+  return persistentKey(memoryKey(params));
+}
 
-  // Pure fallback hash for environments lacking crypto.subtle
-  let hash = 0;
-  for (let i = 0; i < rawKey.length; i++) {
-    const char = rawKey.charCodeAt(i);
-    hash = (hash << 5) - hash + char;
-    hash |= 0;
-  }
-  return `fallback_${Math.abs(hash).toString(16)}`;
+async function persistentKey(rawKey: string): Promise<string> {
+  // Without Web Crypto retain the unambiguous tuple, including its case.
+  if (!globalThis.crypto?.subtle?.digest) return 'fallback_' + rawKey;
+  const hash = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(rawKey));
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function expired(entry: CacheEntry, now: number): boolean {
+  return entry.ttlMs > 0 && now - entry.createdAt > entry.ttlMs;
 }
 
 export class CacheManager {
@@ -111,9 +108,9 @@ export class CacheManager {
     return this.dbPromise;
   }
 
-  private touchL1(entry: CacheEntry): void {
-    this.l1Map.delete(entry.key);
-    this.l1Map.set(entry.key, entry);
+  private touchL1(key: string, entry: CacheEntry): void {
+    this.l1Map.delete(key);
+    this.l1Map.set(key, entry);
     if (this.l1Map.size > this.capacity) {
       const oldestKey = this.l1Map.keys().next().value;
       if (oldestKey !== undefined) {
@@ -122,73 +119,68 @@ export class CacheManager {
     }
   }
 
-  public async get(params: CacheLookupParams): Promise<string | null> {
-    const key = await computeCacheKey(params);
-    const now = Date.now();
+  private epoch = 0;
+  private pending = new Map<string, CacheEntry>();
 
-    // 1. Check L1 Memory Cache
-    const memEntry = this.l1Map.get(key);
-    if (memEntry) {
-      if (memEntry.ttlMs > 0 && now - memEntry.createdAt > memEntry.ttlMs) {
-        this.l1Map.delete(key);
-      } else {
-        memEntry.lastAccessedAt = now;
-        this.touchL1(memEntry);
-        this.hits++;
-        return memEntry.translatedText;
-      }
-    }
-
-    // 2. Check L2 IndexedDB Cache
+  private async read(key: string, epoch: number): Promise<CacheEntry | undefined> {
     const db = await this.getDb();
-    if (!db) {
-      this.misses++;
-      return null;
-    }
-
+    if (!db) return;
+    const id = await persistentKey(key);
+    if (epoch !== this.epoch) return;
     return new Promise(resolve => {
       try {
         const tx = db.transaction(STORE_NAME, 'readonly');
-        const store = tx.objectStore(STORE_NAME);
-        const req = store.get(key);
-
-        req.onsuccess = () => {
-          const entry = req.result as CacheEntry | undefined;
-          if (!entry) {
-            this.misses++;
-            resolve(null);
-            return;
-          }
-
-          if (entry.ttlMs > 0 && now - entry.createdAt > entry.ttlMs) {
-            this.misses++;
-            resolve(null);
-            // Async delete expired item
-            void this.deleteFromDb(key);
-            return;
-          }
-
-          entry.lastAccessedAt = now;
-          this.touchL1(entry);
-          this.hits++;
-          resolve(entry.translatedText);
-        };
-
-        req.onerror = () => {
-          this.misses++;
-          resolve(null);
-        };
+        const req = tx.objectStore(STORE_NAME).get(id);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = tx.onabort = () => resolve(undefined);
       } catch {
-        this.misses++;
-        resolve(null);
+        resolve(undefined);
       }
     });
   }
 
-  public async set(params: CacheStoreParams): Promise<void> {
-    if (!params.translatedText || !params.translatedText.trim()) return;
+  private async purgeExpired(key: string): Promise<void> {
+    try {
+      const db = await this.getDb();
+      if (!db) return;
+      const id = await persistentKey(key);
+      // Recheck under the write lock so an intervening fresh put survives.
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const req = tx.objectStore(STORE_NAME).openCursor(id);
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (cursor && expired(cursor.value, Date.now())) cursor.delete();
+      };
+    } catch {
+      // Storage is optional.
+    }
+  }
 
-    const key = await computeCacheKey(params);
+  public async get(params: CacheLookupParams): Promise<string | null> {
+    const key = memoryKey(params);
+    const epoch = this.epoch;
+    let entry = this.l1Map.get(key);
+    if (!entry) {
+      const stored = await this.read(key, epoch);
+      if (epoch !== this.epoch) return null;
+      entry = this.l1Map.get(key) ?? this.pending.get(key) ?? stored;
+    }
+    const now = Date.now();
+    if (!entry || expired(entry, now)) {
+      this.l1Map.delete(key);
+      this.misses++;
+      if (entry) await this.purgeExpired(key);
+      return null;
+    }
+    entry.lastAccessedAt = now;
+    this.touchL1(key, entry);
+    this.hits++;
+    return entry.translatedText;
+  }
+
+  public async set(params: CacheStoreParams): Promise<void> {
+    if (!params.translatedText?.trim()) return;
+    const key = memoryKey(params);
     const now = Date.now();
     const entry: CacheEntry = {
       key,
@@ -197,25 +189,25 @@ export class CacheManager {
       sourceLang: (params.sourceLang || 'auto').trim().toLowerCase(),
       targetLang: (params.targetLang || 'zh-TW').trim().toLowerCase(),
       engine: (params.engine || '').trim().toLowerCase(),
-      model: (params.model || '').trim().toLowerCase(),
+      model: (params.model || '').trim(),
       createdAt: now,
       lastAccessedAt: now,
       ttlMs: params.ttlMs ?? DEFAULT_CACHE_TTL_MS,
     };
 
-    // Store in L1
-    this.touchL1(entry);
-
-    // Store in L2
-    const db = await this.getDb();
-    if (!db) return;
-
+    this.touchL1(key, entry);
+    if (!globalThis.indexedDB) return;
+    this.pending.set(key, entry);
     try {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.put(entry);
+      const db = await this.getDb();
+      if (!db) return;
+      const id = await persistentKey(key);
+      if (this.pending.get(key) !== entry) return;
+      db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put({ ...entry, key: id });
     } catch {
-      // Best-effort storage
+      // Persistent storage is best effort.
+    } finally {
+      if (this.pending.get(key) === entry) this.pending.delete(key);
     }
   }
 
@@ -227,18 +219,9 @@ export class CacheManager {
     await Promise.all(items.map(item => this.set(item)));
   }
 
-  private async deleteFromDb(key: string): Promise<void> {
-    const db = await this.getDb();
-    if (!db) return;
-    try {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(key);
-    } catch {
-      // Ignore
-    }
-  }
-
   public async clear(): Promise<void> {
+    this.epoch++;
+    this.pending.clear();
     this.l1Map.clear();
     this.hits = 0;
     this.misses = 0;
@@ -249,10 +232,8 @@ export class CacheManager {
     return new Promise(resolve => {
       try {
         const tx = db.transaction(STORE_NAME, 'readwrite');
-        const store = tx.objectStore(STORE_NAME);
-        const req = store.clear();
-        req.onsuccess = () => resolve();
-        req.onerror = () => resolve();
+        tx.oncomplete = tx.onabort = () => resolve();
+        tx.objectStore(STORE_NAME).clear();
       } catch {
         resolve();
       }

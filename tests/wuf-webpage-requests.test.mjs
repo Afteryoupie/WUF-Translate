@@ -758,3 +758,58 @@ test('Local LLM webpage flow preserves paired link markers, validates edge cases
     globalThis.fetch = oldFetch;
   }
 });
+
+test('overlapping webpage IDs cannot orphan the first controller and are reusable after settlement', async t => {
+  const chrome = globalThis.chrome;
+  storage();
+  t.after(() => { globalThis.chrome = chrome; });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected provider call'); });
+  const sender = { tab: {id: 78}, frameId: 1, documentId: 'same' };
+  const request = { texts: ['Cancel me'], engine: 'google-translate', targetLanguage: 'ja', purpose: 'webpage' };
+  const types = ['wuf:wupage-translate', 'wuf:translate-text'];
+  for (const type of types) for (const second of types) {
+    const requestId = 'reusable';
+    const first = handleRuntimeMessage({ type, requestId, request }, sender);
+    const duplicate = handleRuntimeMessage({ type: second, requestId, request }, sender);
+    await handleRuntimeMessage({ type: 'wuf:cancel-webpage-request', requestId }, sender);
+    const [original, collision] = await Promise.all([first, duplicate]);
+    assert.equal(original.ok, false);
+    assert.notEqual(original.error.code, 'INVALID_MESSAGE');
+    assert.equal(collision.error?.code, 'INVALID_MESSAGE');
+    assert.equal(fetch.mock.callCount(), 0);
+  }
+});
+
+test('cancellation isolates every component of the browser sender and request ID', async t => {
+  const chrome = globalThis.chrome;
+  storage();
+  t.after(() => { globalThis.chrome = chrome; });
+  const active = new Map();
+  let ready;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const text = new URL(url).searchParams.get('q');
+    active.set(text, init.signal);
+    ready();
+    return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }));
+  });
+  const scopes = [[80,0,'doc','id'], [81,0,'doc','id'], [80,1,'doc','id'], [80,0,'other','id'], [80,0,'doc','other']];
+  const runs = [];
+  for (const [id, frameId, documentId, requestId] of scopes) {
+    const sender = { tab: { id }, frameId, documentId };
+    const text = 'Pending paragraph ' + runs.length;
+    const started = new Promise(resolve => { ready = resolve; });
+    const response = handleRuntimeMessage({ type: 'wuf:translate-text', requestId, request: {
+      texts: [text], engine: 'google-translate', targetLanguage: 'ja', purpose: 'webpage',
+    } }, sender);
+    runs.push({ sender, requestId, response, text });
+    await started;
+  }
+  const stopped = new Set();
+  for (const i of [2, 0, 4, 1, 3]) {
+    const { requestId, sender, response } = runs[i];
+    await handleRuntimeMessage({ type: 'wuf:cancel-webpage-request', requestId }, sender);
+    stopped.add(i);
+    runs.forEach(({ text }, j) => assert.equal(active.get(text).aborted, stopped.has(j)));
+    assert.equal((await response).ok, false);
+  }
+});
