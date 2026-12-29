@@ -23,7 +23,6 @@
 - [x] Share local picker behavior in options/options.ts and lib/local-model-picker.ts. Verify offline, refresh ownership, credential isolation, and the full suite.
 - [x] Reproduce redundant settings reads, duplicate work, stale model reuse and malformed response handling in navigation and phase 3 tests.
 - [x] Pass the config snapshot through the DOM queue, group equivalent requests per run, verify individual DOM ownership and progress, then rerun browser integration.
-- [x] Verify the independent WuPage v1.5.5 checkout against UPSTREAM.json. Exercise batch sizes around the 16-item limit in tests/wuf-wupage-parity.test.mjs and run the full suite with WUPAGE_SOURCE.
 - [x] Reproduce cross-path readiness sharing and incomplete authentication in Watchdog property tests. Unify management headers, isolate caller overrides and verify the full suite.
 - [x] Compare display timing against a linear oracle across appends, overlaps, prepaint and seeks. Verify bounded probes and real content integration.
 - [x] Test language subtag boundaries and catalog equality. Derive translation keys from the default dictionary and compare all exports to the pre-edit snapshot.
@@ -42,17 +41,16 @@
 上次完整測試 210 通過、0 跳過。變更尚未提交，保留工作區原有修改。下次從第一項開始。
 
 - [x] 比對 partitionTextBatches 和 partitionWebpageBatches。先測首批限制、超長單筆、順序與不漏項，再合併重複邏輯。
-- [ ] 精簡 YouTube 視窗狀態與供應商設定。每步跑回歸測試，保留公開 API 與 WuPage 來源驗證。wuf-src 含 vendor 的 TS 從 23,729 行降至 22,858 行，減半還差 10,994 行。
+- [ ] 精簡 YouTube 視窗狀態與供應商設定。每步跑回歸測試，保留公開 API。wuf-src 含 vendor 的 TS 從 23,729 行降至 22,858 行，減半還差 10,994 行。
 - [ ] 補字幕、YouTube、網頁端到端基準，分冷熱快取、重複和唯一輸入。記憶體快取約 23.6×，唯一請求未達標。模擬冷請求約 22 ms，其中必要等待 20 ms，相同條件上限約 1.1×。記錄無法達 100× 的案例。
 - [ ] 用 git log --reverse 逐筆建立修復、性質測試與缺口對照表，優先核對 XML、JSON3、ASR 時序。
 - [ ] 續補 docs/subtitle-invariants.md，逐項標記假設、證明或反例。優先對取消、重試和快取寫入交錯做模型檢查，註明探索界限。
 
-保留 outputs/wupage-oracle-v1.5.5 以執行比對測試。重跑時確認沒有跳過。
 
 ```sh
-npm run typecheck && WUPAGE_SOURCE=outputs/wupage-oracle-v1.5.5 npm test
+npm run typecheck && npm test
 for bench in scripts/bench-*.mjs; do node "$bench" || break; done
-npm run build:store && WUF_MODULE_ROOT=dist/wuf-store node --test tests/wuf-module-graph.test.mjs tests/wuf-wupage-edge.test.mjs
+npm run build:store && WUF_MODULE_ROOT=dist/wuf-store node --test tests/wuf-module-graph.test.mjs
 git diff --check
 ```
 

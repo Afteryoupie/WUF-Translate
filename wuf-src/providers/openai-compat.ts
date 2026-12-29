@@ -114,6 +114,7 @@ export interface ChatCompletionBuildOptions {
   texts: string[];
   targetLanguage: string;
   platform?: string;
+  serverSelectedModel?: boolean;
 }
 
 export function buildChatCompletionRequestBody(
@@ -123,7 +124,7 @@ export function buildChatCompletionRequestBody(
   const rawModel = (provider.effectiveModel ?? provider.model ?? '').trim();
   const normalizedModel = rawModel === 'default' ? '' : rawModel;
   const effectiveModel =
-    provider.profileType === 'local'
+    provider.profileType === 'local' && !options.serverSelectedModel
       ? localModelForPlatform(normalizedModel, provider.baseUrl, platform)
       : normalizedModel;
 
@@ -194,6 +195,7 @@ export interface OpenAICompatRequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   platform?: string;
+  serverSelectedModel?: boolean;
   watchdogOptions?: WatchdogClientOptions;
 }
 
@@ -214,6 +216,7 @@ export async function translateWithOpenAICompat(
     texts,
     targetLanguage,
     platform,
+    serverSelectedModel: options.serverSelectedModel,
   });
   if (provider.profileType === 'local' && body.stream === undefined) {
     body.stream = false;

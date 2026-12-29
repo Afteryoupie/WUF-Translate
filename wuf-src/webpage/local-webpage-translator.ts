@@ -21,7 +21,6 @@ import {
   waitForLocalModel,
 } from '../providers/openai-compat.ts';
 import { translateWithOpenCC } from '../providers/opencc.ts';
-import { normalizeProtectedText } from '../vendor/wupage/shared/protected-text';
 
 export const LOCAL_SENTENCE_CHUNK_MAX_CHARS = 360;
 
@@ -38,10 +37,10 @@ export interface LocalWebpageTranslationOptions {
   maxChunkChars?: number;
 }
 
-const PROTECTED_TOKEN_RE = new RegExp(`⟪WUPAGE\\d+⟫|${INLINE_MARKER.source}`, 'gu');
-const WUPAGE_TOKEN_SPLIT_RE = /(⟪WUPAGE\d+⟫)/gu;
-const WUPAGE_TOKEN_EXACT_RE = /^⟪WUPAGE\d+⟫$/u;
-const WUPAGE_MARKER_SCAN_RE = /⟪WUPAGE\d+⟫/gu;
+const PROTECTED_TOKEN_RE = new RegExp(`⟪WUF_LINK\\d+⟫|${INLINE_MARKER.source}`, 'gu');
+const WUF_LINK_TOKEN_SPLIT_RE = /(⟪WUF_LINK\d+⟫)/gu;
+const WUF_LINK_TOKEN_EXACT_RE = /^⟪WUF_LINK\d+⟫$/u;
+const WUF_LINK_MARKER_SCAN_RE = /⟪WUF_LINK\d+⟫/gu;
 
 export interface ProtectedLinkPair {
   openMarker: string;
@@ -54,7 +53,7 @@ export interface ProtectedLinkPair {
 
 export function extractProtectedLinkPairs(sourceText: string): ProtectedLinkPair[] {
   const occurrences: Array<{ marker: string; start: number; end: number }> = [];
-  for (const match of sourceText.matchAll(WUPAGE_MARKER_SCAN_RE)) {
+  for (const match of sourceText.matchAll(WUF_LINK_MARKER_SCAN_RE)) {
     const marker = match[0];
     const start = match.index ?? 0;
     occurrences.push({ marker, start, end: start + marker.length });
@@ -106,8 +105,9 @@ export function validateProtectedWebpageText(
   sourceText: string,
   translatedText: string,
 ): string | undefined {
-  const normalized = normalizeProtectedText(sourceText, translatedText);
-  if (normalized === undefined) return undefined;
+  const markers = (value: string) => (value.match(WUF_LINK_MARKER_SCAN_RE) ?? []).sort().join(',');
+  if (markers(sourceText) !== markers(translatedText)) return undefined;
+  const normalized = translatedText;
 
   const pairs = extractProtectedLinkPairs(sourceText);
   if (!pairs.length) return normalized;
@@ -138,7 +138,7 @@ export function validateProtectedWebpageText(
       cursor = span.end + span.closeLength;
     }
     result += text.slice(cursor);
-    return result.replace(WUPAGE_MARKER_SCAN_RE, ' ');
+    return result.replace(WUF_LINK_MARKER_SCAN_RE, ' ');
   };
 
   const sourceOutside = stripLinkSpans(
@@ -153,7 +153,7 @@ export function validateProtectedWebpageText(
     return undefined;
   }
 
-  for (const match of sourceText.matchAll(WUPAGE_MARKER_SCAN_RE)) {
+  for (const match of sourceText.matchAll(WUF_LINK_MARKER_SCAN_RE)) {
     const marker = match[0];
     if (pairedMarkers.has(marker)) continue;
     const srcIdx = match.index ?? 0;
@@ -170,10 +170,10 @@ async function translateProseSlices(
   sliceText: string,
   translateFragment: (fragment: string) => Promise<string>,
 ): Promise<string> {
-  const parts = sliceText.split(WUPAGE_TOKEN_SPLIT_RE);
+  const parts = sliceText.split(WUF_LINK_TOKEN_SPLIT_RE);
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
-    if (!part || WUPAGE_TOKEN_EXACT_RE.test(part) || !/\p{L}/u.test(part)) {
+    if (!part || WUF_LINK_TOKEN_EXACT_RE.test(part) || !/\p{L}/u.test(part)) {
       continue;
     }
     const lead = /^\s*/u.exec(part)![0];
@@ -408,7 +408,7 @@ export function splitParagraphIntoSentenceChunks(
     return [{ paragraphId, chunkIndex: 0, prefix: text, coreText: '', suffix: '' }];
   }
 
-  const hasMarkersInBody = /⟪WUPAGE\d+⟫/u.test(text.slice(body.start, body.end));
+  const hasMarkersInBody = /⟪WUF_LINK\d+⟫/u.test(text.slice(body.start, body.end));
   if (body.end - body.start <= maxChunkChars && !hasMarkersInBody) {
     return [
       {
@@ -449,8 +449,8 @@ export function splitParagraphIntoSentenceChunks(
   for (let i = 1; i < atomicSpans.length; i++) {
     const next = atomicSpans[i];
     const hasNewlineBetween = /[\r\n]/u.test(text.slice(currentGroup.end, next.start));
-    const currentHasMarkers = /⟪WUPAGE\d+⟫/u.test(text.slice(currentGroup.start, currentGroup.end));
-    const nextHasMarkers = /⟪WUPAGE\d+⟫/u.test(text.slice(next.start, next.end));
+    const currentHasMarkers = /⟪WUF_LINK\d+⟫/u.test(text.slice(currentGroup.start, currentGroup.end));
+    const nextHasMarkers = /⟪WUF_LINK\d+⟫/u.test(text.slice(next.start, next.end));
     if (!hasNewlineBetween && !(currentHasMarkers && nextHasMarkers) && next.end - currentGroup.start <= maxChunkChars) {
       currentGroup.end = next.end;
     } else {
@@ -525,7 +525,7 @@ async function translatePlainChunk(
   signal?: AbortSignal,
 ): Promise<string> {
   signal?.throwIfAborted();
-  const matchedTokens = Array.from(new Set(text.match(/⟪WUPAGE\d+⟫/gu) ?? []));
+  const matchedTokens = Array.from(new Set(text.match(/⟪WUF_LINK\d+⟫/gu) ?? []));
   const hasPairedLinks = extractProtectedLinkPairs(text).length > 0;
   const systemPrompt = buildPlainTextSystemPrompt(
     targetLanguage,
@@ -538,6 +538,8 @@ async function translatePlainChunk(
       ...provider,
       systemPrompt,
     },
+    // The local provider has already applied platform fallback before querying the server.
+    serverSelectedModel: true,
     texts: [text],
     targetLanguage,
     timeoutMs,
@@ -657,7 +659,7 @@ export async function translateLocalWebpage(
       const hit = await globalCacheManager.get({ ...cacheKey, text: sourceText });
       signal?.throwIfAborted();
       if (hit !== null) {
-        const validated = preservePlaceholders && /⟪WUPAGE\d+⟫/u.test(sourceText)
+        const validated = preservePlaceholders && /⟪WUF_LINK\d+⟫/u.test(sourceText)
           ? validateProtectedWebpageText(sourceText, hit)
           : hit;
         if (validated !== undefined) {
@@ -680,7 +682,7 @@ export async function translateLocalWebpage(
         translatedChunks.push('');
         continue;
       }
-      const hasMarkers = preservePlaceholders && /⟪WUPAGE\d+⟫/u.test(chunk.coreText);
+      const hasMarkers = preservePlaceholders && /⟪WUF_LINK\d+⟫/u.test(chunk.coreText);
       const translatedCore = hasMarkers
         ? await translateProtectedChunkPlain(
             chunk.coreText,
@@ -701,7 +703,7 @@ export async function translateLocalWebpage(
 
     signal?.throwIfAborted();
     let reassembled = reassembleParagraphChunks(paragraphId, chunks, translatedChunks);
-    if (preservePlaceholders && /⟪WUPAGE\d+⟫/u.test(sourceText)) {
+    if (preservePlaceholders && /⟪WUF_LINK\d+⟫/u.test(sourceText)) {
       let validated = validateProtectedWebpageText(sourceText, reassembled);
       if (validated === undefined) {
         const repaired = await repairProtectedWebpageText(sourceText, (fragment) =>

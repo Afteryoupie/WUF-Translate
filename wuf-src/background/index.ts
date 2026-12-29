@@ -25,19 +25,7 @@ import { executeTranslation } from '../providers/index.ts';
 import { translateWithOpenCC } from '../providers/opencc.ts';
 import { runSubtitleDecisionPipeline } from '../subtitle/subtitle-decisions.ts';
 import { resolvePresetProvider } from '../lib/provider-profiles.ts';
-import { FrameSessionManager } from '../vendor/wupage/background/frame-sessions';
-import { ProviderError } from '../vendor/wupage/shared/errors';
-import { toWuPageError } from '../webpage/wupage-errors.ts';
-import { translateWuPage } from '../webpage/wupage-background.ts';
 import { translateLocalWebpage } from '../webpage/local-webpage-translator.ts';
-import { CACHE_PREFIX as WUPAGE_CACHE_PREFIX } from '../vendor/wupage/core/shared/defaults';
-import { ProviderError as WuPageCoreProviderError } from '../vendor/wupage/core/shared/errors';
-
-let wupageFrames: FrameSessionManager | undefined;
-function getWuPageFrames(): FrameSessionManager {
-  if (!wupageFrames) { wupageFrames = new FrameSessionManager(); wupageFrames.install(); }
-  return wupageFrames;
-}
 
 const webpageRequests = new Map<string, AbortController>();
 
@@ -87,8 +75,7 @@ export async function handleRuntimeMessage(
     if (key) webpageRequests.get(key)?.abort();
     return { ok: true, data: {} };
   }
-  if (!((message.type === 'wuf:translate-text' && message.request.purpose === 'webpage')
-    || message.type === 'wuf:wupage-translate') || !key) {
+  if (!(message.type === 'wuf:translate-text' && message.request.purpose === 'webpage') || !key) {
     return handleMessage(message, sender);
   }
   // The sender has only one cancellation address for this ID.
@@ -98,18 +85,7 @@ export async function handleRuntimeMessage(
   const controller = new AbortController();
   webpageRequests.set(key, controller);
   try {
-    if (message.request.wupageSession && sender) {
-      return await getWuPageFrames().translate({ texts: message.request.texts, targetLang: message.request.targetLanguage,
-        pageSession: message.request.wupageSession }, sender, async signal => {
-        const response = await handleMessage(message, sender, signal ? AbortSignal.any([signal, controller.signal]) : controller.signal);
-        if (!response.ok) throw toWuPageError(response.error);
-        return response;
-      });
-    }
     return await handleMessage(message, sender, controller.signal);
-  } catch (error) {
-    if (error instanceof ProviderError) return { ok: false, error: { code: error.errorCode, message: error.message, retryAfterMs: error.retryAfterMs } };
-    throw error;
   }
   finally { webpageRequests.delete(key); }
 }
@@ -131,11 +107,6 @@ async function handleMessage(
     }
 
     switch (message.type) {
-      case 'wuf:wupage-frame': {
-        if (!sender) throw new Error('Frame requests require a browser sender.');
-        if (message.request.type === 'EXECUTE_TRANSLATION_SHORTCUT') throw new Error('Unsupported frame shortcut.');
-        return { ok: true, data: await getWuPageFrames().handle(message.request, sender) };
-      }
       case 'wuf:get-settings': {
         const snapshot = await loadSettingsSnapshot();
         return { ok: true, data: snapshot };
@@ -199,11 +170,6 @@ async function handleMessage(
         return { ok: true, data: await probeWatchdogEndpoint(baseUrl, options) };
       }
 
-      case 'wuf:wupage-translate': {
-        const [saved, secrets] = await Promise.all([loadSavedSettings(), loadLocalSecrets()]);
-        signal?.throwIfAborted();
-        return { ok: true, data: await translateWuPage(message.request, saved, secrets, signal, message.bypassCache) };
-      }
 
       case 'wuf:translate-text': {
         const [saved, secrets] = await Promise.all([
@@ -218,7 +184,7 @@ async function handleMessage(
             req.applyOpenCC ?? (saved.openccEnabled && /^zh/i.test(req.targetLanguage));
           return {
             ok: true,
-            data: await translateLocalWebpage(req, saved, secrets, signal, false, {
+            data: await translateLocalWebpage(req, saved, secrets, signal, Boolean(message.bypassCache), {
               applyOpenCC: shouldApplyOpenCC,
             }),
           };
@@ -228,7 +194,7 @@ async function handleMessage(
         const targetLang = req.targetLanguage || saved.webpage.targetLanguage;
         const identity = { sourceLang: req.sourceLanguage || 'auto', targetLang, engine: req.engine };
         // Literal fallback keys must never contain a provider credential.
-        const cacheable = !provider || typeof globalThis.crypto?.subtle?.digest === 'function';
+        const cacheable = !message.bypassCache && (!provider || typeof globalThis.crypto?.subtle?.digest === 'function');
         const key = {
           ...identity,
           model: cacheable ? await computeCacheKey({
@@ -374,7 +340,7 @@ async function handleMessage(
         let count = 0;
         let bytes = 0;
         for (const [k, v] of Object.entries(local)) {
-          if (k.startsWith('wuf:cache:') || k.startsWith('tr:') || k.startsWith(WUPAGE_CACHE_PREFIX)) {
+          if (k.startsWith('wuf:cache:') || k.startsWith('tr:')) {
             count++;
             bytes += JSON.stringify(v).length;
           }
@@ -395,7 +361,7 @@ async function handleMessage(
         await globalCacheManager.clear();
         const local = (await globalThis.chrome?.storage?.local?.get(null)) || {};
         const keysToRemove = Object.keys(local).filter(
-          k => k.startsWith('wuf:cache:') || k.startsWith('tr:') || k.startsWith(WUPAGE_CACHE_PREFIX),
+          k => k.startsWith('wuf:cache:') || k.startsWith('tr:'),
         );
         if (keysToRemove.length > 0 && globalThis.chrome?.storage?.local?.remove) {
           await globalThis.chrome.storage.local.remove(keysToRemove);
@@ -455,9 +421,6 @@ async function handleMessage(
       }
     }
   } catch (err) {
-    if (err instanceof WuPageCoreProviderError) {
-      return { ok: false, error: { code: err.errorCode, message: err.message, retryAfterMs: err.retryAfterMs } };
-    }
     if (err instanceof WufProviderError) {
       return {
         ok: false,

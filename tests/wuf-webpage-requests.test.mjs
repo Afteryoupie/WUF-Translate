@@ -8,7 +8,6 @@ import {
   reassembleParagraphChunks,
   repairProtectedWebpageText,
   splitParagraphIntoSentenceChunks,
-  toWuPageSettings,
   validateProtectedWebpageText,
 } from '../dist/wuf/index.js';
 
@@ -32,7 +31,7 @@ test('Webpage cancellation reaches fetch and is scoped to the sending document',
   };
   const sender = { tab: { id: 71 }, frameId: 0, documentId: 'current-document' };
   try {
-    const running = handleRuntimeMessage({ type: 'wuf:wupage-translate', requestId: 'request-one',
+    const running = handleRuntimeMessage({ type: 'wuf:translate-text', requestId: 'request-one',
       request: { texts: ['Cancel this paragraph'], engine: 'google-translate', targetLanguage: 'zh-TW', purpose: 'webpage', preservePlaceholders: true } }, sender);
     await ready;
     await handleRuntimeMessage({ type: 'wuf:cancel-webpage-request', requestId: 'request-one' }, { ...sender, documentId: 'other-document' });
@@ -50,7 +49,7 @@ test('Stopping during the initial settings read prevents the provider request', 
   globalThis.fetch = async () => { calls++; throw new Error('Provider must not run'); };
   const sender = { tab: { id: 72 }, frameId: 0, documentId: 'settings-pending' };
   try {
-    const running = handleRuntimeMessage({ type: 'wuf:wupage-translate', requestId: 'request-two',
+    const running = handleRuntimeMessage({ type: 'wuf:translate-text', requestId: 'request-two',
       request: { texts: ['Not yet sent'], engine: 'google-translate', targetLanguage: 'zh-TW', purpose: 'webpage', preservePlaceholders: true } }, sender);
     await handleRuntimeMessage({ type: 'wuf:cancel-webpage-request', requestId: 'request-two' }, sender);
     assert.equal((await running).ok, false);
@@ -67,11 +66,11 @@ test('Webpage cache invalidates when model, prompt, context or endpoint changes'
   let calls = 0;
   const prompts = [];
   globalThis.fetch = async (_url, init) => {
-    calls++; prompts.push(JSON.parse(JSON.parse(init.body).messages.at(-1).content).context);
-    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify([`譯文 ${calls}`]) } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    calls++; prompts.push(JSON.parse(init.body).messages[0].content);
+    return new Response(JSON.stringify({ choices: [{ message: { content: `譯文 ${calls}` } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
   };
   const request = { texts: ['A repeated article sentence'], engine: 'openai-compat-online', targetLanguage: 'zh-TW', purpose: 'webpage', webpageContext: 'Physics article', preservePlaceholders: true };
-  const translate = () => handleRuntimeMessage({ type: 'wuf:wupage-translate', request });
+  const translate = () => handleRuntimeMessage({ type: 'wuf:translate-text', request });
   try {
     assert.equal((await translate()).ok, true);
     assert.equal((await translate()).ok, true);
@@ -91,47 +90,20 @@ test('Webpage cache invalidates when model, prompt, context or endpoint changes'
   } finally { globalThis.chrome = oldChrome; globalThis.fetch = oldFetch; }
 });
 
-test('WuPage protected text repairs incorrect marker IDs before caching', async () => {
-  const oldChrome = globalThis.chrome; const oldFetch = globalThis.fetch;
-  const settings = storage(); settings.openccEnabled = false;
-  settings.providers.online.baseUrl = 'https://translation.example/v1'; settings.providers.online.model = 'protected-model';
-  const calls = [];
-  globalThis.fetch = async (_url, init) => {
-    const body = JSON.parse(init.body); const [text] = JSON.parse(body.messages.at(-1).content).texts;
-    calls.push(text);
-    assert.match(body.messages[0].content, /into zh-TW/);
-    const translation = text.includes('⟪WUPAGE0⟫') ? '錯誤 ⟪WUPAGE1⟫' : `譯文 ${text}`;
-    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify([translation]) } }] }));
-  };
-  const request = { texts: ['Read ⟪WUPAGE0⟫ carefully.'], targetLanguage: 'zh-TW', engine: 'openai-compat-online',
-    purpose: 'webpage', webpageContext: 'API documentation', preservePlaceholders: true };
-  try {
-    const response = await handleRuntimeMessage({ type: 'wuf:wupage-translate', request });
-    assert.equal(response.ok, true);
-    assert.match(response.data.translations[0], /⟪WUPAGE0⟫/);
-    assert.doesNotMatch(response.data.translations[0], /WUPAGE1/);
-    assert.ok(calls.some(text => !text.includes('WUPAGE') && text.includes('Read')), 'Recovery must translate prose with protected content withheld');
-    const before = calls.length;
-    const cached = await handleRuntimeMessage({ type: 'wuf:wupage-translate', request });
-    assert.deepEqual(cached.data.translations, response.data.translations);
-    assert.equal(calls.length, before, 'Validated protected translation was not cached');
-  } finally { globalThis.chrome = oldChrome; globalThis.fetch = oldFetch; }
-});
-
-test('WuPage protected-text recovery does not multiply authentication failures', async () => {
+test('WUF protected-text recovery does not multiply authentication failures', async () => {
   const oldChrome = globalThis.chrome; const oldFetch = globalThis.fetch;
   const settings = storage(); settings.providers.online.baseUrl = 'https://translation.example/v1';
   let calls = 0;
   globalThis.fetch = async () => { calls++; return new Response('Unauthorized', { status: 401 }); };
   try {
-    const response = await handleRuntimeMessage({ type: 'wuf:wupage-translate', request: {
-      texts: ['Use ⟪WUPAGE0⟫ safely.'], targetLanguage: 'zh-TW', engine: 'openai-compat-online', purpose: 'webpage', preservePlaceholders: true,
+    const response = await handleRuntimeMessage({ type: 'wuf:translate-text', request: {
+      texts: ['Use ⟪WUF_LINK0⟫ safely.'], targetLanguage: 'zh-TW', engine: 'openai-compat-online', purpose: 'webpage', preservePlaceholders: true,
     } });
     assert.equal(response.ok, false); assert.equal(calls, 1);
   } finally { globalThis.chrome = oldChrome; globalThis.fetch = oldFetch; }
 });
 
-test('WuPage forwards custom temperature, thinkingLevel, extraBodyJson, and fetchTimeoutSec matching subtitle requests', async () => {
+test('WUF forwards custom temperature, thinkingLevel, extraBodyJson, and fetchTimeoutSec matching subtitle requests', async () => {
   const oldChrome = globalThis.chrome; const oldFetch = globalThis.fetch;
   try {
     // 1. Customized temperature=0.7, thinkingLevel='off', extraBodyJson={"max_tokens":123}
@@ -151,7 +123,7 @@ test('WuPage forwards custom temperature, thinkingLevel, extraBodyJson, and fetc
       });
     };
     const res = await handleRuntimeMessage({
-      type: 'wuf:wupage-translate',
+      type: 'wuf:translate-text',
       request: {
         texts: ['Hello'],
         targetLanguage: 'zh-TW',
@@ -198,7 +170,7 @@ test('WuPage forwards custom temperature, thinkingLevel, extraBodyJson, and fetc
     nullTempSettings.providers.online.temperature = null;
     capturedBody = null;
     const resNullTemp = await handleRuntimeMessage({
-      type: 'wuf:wupage-translate',
+      type: 'wuf:translate-text',
       request: {
         texts: ['Hello'],
         targetLanguage: 'zh-TW',
@@ -239,7 +211,7 @@ test('WuPage forwards custom temperature, thinkingLevel, extraBodyJson, and fetc
     };
     try {
       const timeoutRes = await handleRuntimeMessage({
-        type: 'wuf:wupage-translate',
+        type: 'wuf:translate-text',
         request: {
           texts: ['Hello'],
           targetLanguage: 'zh-TW',
@@ -259,7 +231,7 @@ test('WuPage forwards custom temperature, thinkingLevel, extraBodyJson, and fetc
   }
 });
 
-test('WuPage handles authenticated local servers without misreporting WATCHDOG_ERROR or waking Native Host', async () => {
+test('WUF handles authenticated local servers without misreporting WATCHDOG_ERROR or waking Native Host', async () => {
   const oldChrome = globalThis.chrome; const oldFetch = globalThis.fetch;
   try {
     let nativeCalls = 0;
@@ -309,7 +281,7 @@ test('WuPage handles authenticated local servers without misreporting WATCHDOG_E
     // Unauthenticated port 8080 reports auth error and never calls Native Host
     installAuthStorage('http://127.0.0.1:8080/v1', '');
     const unauthRes = await handleRuntimeMessage({
-      type: 'wuf:wupage-translate',
+      type: 'wuf:translate-text',
       request: {
         texts: ['Hello'],
         targetLanguage: 'zh-TW',
@@ -328,7 +300,7 @@ test('WuPage handles authenticated local servers without misreporting WATCHDOG_E
     seen.length = 0;
     installAuthStorage('http://127.0.0.1:18081/v1', 'secret-key');
     const authRes = await handleRuntimeMessage({
-      type: 'wuf:wupage-translate',
+      type: 'wuf:translate-text',
       request: {
         texts: ['Hello'],
         targetLanguage: 'zh-TW',
@@ -356,31 +328,6 @@ test('Local LLM webpage flow uses single concurrency, plain text, and cold-start
   settings.providers.local.baseUrl = 'http://127.0.0.1:8080/v1';
   settings.providers.local.model = '';
 
-  const wuLocal = toWuPageSettings({
-    savedSettings: settings,
-    runtimeSettings: settings,
-    apiKeys: { online: '', local: '' },
-    activeProvider: { ...settings.providers.local, profileType: 'local', apiKey: '', effectiveModel: '', runtimeFallbackApplied: false },
-    webpageProvider: { ...settings.providers.local, profileType: 'local', apiKey: '', effectiveModel: '', runtimeFallbackApplied: false },
-    subtitleProvider: { ...settings.providers.online, profileType: 'online', apiKey: '', effectiveModel: '', runtimeFallbackApplied: false },
-  });
-  assert.equal(wuLocal.concurrency, 1);
-  assert.equal(wuLocal.chunkSize, 1);
-  assert.equal(wuLocal.providers[0].concurrency, 1);
-  assert.equal(wuLocal.providers[0].chunkSize, 1);
-
-  settings.webpage.engine = 'openai-compat-online';
-  const wuOnline = toWuPageSettings({
-    savedSettings: settings,
-    runtimeSettings: settings,
-    apiKeys: { online: '', local: '' },
-    activeProvider: { ...settings.providers.online, profileType: 'online', apiKey: '', effectiveModel: '', runtimeFallbackApplied: false },
-    webpageProvider: { ...settings.providers.online, profileType: 'online', apiKey: '', effectiveModel: '', runtimeFallbackApplied: false },
-    subtitleProvider: { ...settings.providers.online, profileType: 'online', apiKey: '', effectiveModel: '', runtimeFallbackApplied: false },
-  });
-  assert.equal(wuOnline.providers[0].concurrency, 3);
-  assert.equal(wuOnline.providers[0].chunkSize, 3200);
-  settings.webpage.engine = 'openai-compat-local';
 
   const events = [];
   let awake = false;
@@ -411,7 +358,7 @@ test('Local LLM webpage flow uses single concurrency, plain text, and cold-start
   try {
     await handleRuntimeMessage({ type: 'wuf:clear-cache' });
     const res = await handleRuntimeMessage({
-      type: 'wuf:wupage-translate',
+      type: 'wuf:translate-text',
       request: {
         texts: ['First paragraph.', 'Second paragraph.'],
         paragraphIds: ['p-1', 'p-2'],
@@ -435,7 +382,7 @@ test('Local LLM webpage flow uses single concurrency, plain text, and cold-start
 test('Local LLM splits long paragraphs on sentence boundaries and reassembles by paragraph ID with marker recovery', async () => {
   const longParagraph = [
     'Modern local language models process short paragraphs quickly when context stays bounded and clear.',
-    'However, when a single web paragraph stretches past several hundred characters with inline code like ⟪WUPAGE0⟫, sending the entire block together risks slow latency or dropped markers.',
+    'However, when a single web paragraph stretches past several hundred characters with inline code like ⟪WUF_LINK0⟫, sending the entire block together risks slow latency or dropped markers.',
     'Splitting along natural sentence boundaries lets each piece translate reliably in plain text.',
     'Finally, code reassembles every translated sentence in exact paragraph order using the original paragraph ID.',
   ].join(' ');
@@ -444,7 +391,7 @@ test('Local LLM splits long paragraphs on sentence boundaries and reassembles by
   assert.ok(chunks.length >= 3, `Expected >= 3 sentence chunks, got ${chunks.length}`);
   assert.ok(chunks.every(chunk => chunk.paragraphId === 'para-42'));
   assert.equal(
-    chunks.some(chunk => chunk.coreText.includes('⟪WUPAGE0⟫')),
+    chunks.some(chunk => chunk.coreText.includes('⟪WUF_LINK0⟫')),
     true,
     'Protected placeholder must never be split across sentence chunks',
   );
@@ -475,8 +422,8 @@ test('Local LLM splits long paragraphs on sentence boundaries and reassembles by
       const body = JSON.parse(String(init.body));
       const usr = body.messages.at(-1).content;
       seenRequests.push(usr);
-      // Simulate the local model dropping ⟪WUPAGE0⟫ on the chunk containing it, then succeeding on prose fragments.
-      if (usr.includes('⟪WUPAGE0⟫')) {
+      // Simulate the local model dropping ⟪WUF_LINK0⟫ on the chunk containing it, then succeeding on prose fragments.
+      if (usr.includes('⟪WUF_LINK0⟫')) {
         return Response.json({ choices: [{ message: { content: '遺漏標記的整句翻譯' } }] });
       }
       return Response.json({ choices: [{ message: { content: `中(${usr})` } }] });
@@ -487,7 +434,7 @@ test('Local LLM splits long paragraphs on sentence boundaries and reassembles by
   try {
     await handleRuntimeMessage({ type: 'wuf:clear-cache' });
     const res = await handleRuntimeMessage({
-      type: 'wuf:wupage-translate',
+      type: 'wuf:translate-text',
       request: {
         texts: [longParagraph],
         paragraphIds: ['para-42'],
@@ -499,7 +446,7 @@ test('Local LLM splits long paragraphs on sentence boundaries and reassembles by
     });
     assert.equal(res.ok, true, JSON.stringify(res));
     assert.equal(res.data.translations.length, 1);
-    assert.match(res.data.translations[0], /⟪WUPAGE0⟫/);
+    assert.match(res.data.translations[0], /⟪WUF_LINK0⟫/);
     assert.ok(seenRequests.length >= 3, 'Expected multi-chunk plain-text requests plus fragment recovery');
   } finally {
     globalThis.chrome = oldChrome;
@@ -539,16 +486,16 @@ test('Local LLM webpage cache isolates by endpoint, model, language, prompt, and
     const reqOne = { texts: ['Good first paragraph'], paragraphIds: ['p-1'], targetLanguage: 'zh-TW', engine: 'openai-compat-local', purpose: 'webpage', preservePlaceholders: true };
     const reqTwo = { texts: ['Bad second paragraph'], paragraphIds: ['p-2'], targetLanguage: 'zh-TW', engine: 'openai-compat-local', purpose: 'webpage', preservePlaceholders: true };
 
-    const okFirst = await handleRuntimeMessage({ type: 'wuf:wupage-translate', request: reqOne });
-    const badSecond = await handleRuntimeMessage({ type: 'wuf:wupage-translate', request: reqTwo });
+    const okFirst = await handleRuntimeMessage({ type: 'wuf:translate-text', request: reqOne });
+    const badSecond = await handleRuntimeMessage({ type: 'wuf:translate-text', request: reqTwo });
     assert.equal(okFirst.ok, true);
     assert.equal(badSecond.ok, false);
 
     // Retry both: paragraph 1 comes from cache (calls stays unchanged), paragraph 2 now succeeds.
     failSecond = false;
     const callsBeforeRetry = calls;
-    const retryFirst = await handleRuntimeMessage({ type: 'wuf:wupage-translate', request: reqOne });
-    const retrySecond = await handleRuntimeMessage({ type: 'wuf:wupage-translate', request: reqTwo });
+    const retryFirst = await handleRuntimeMessage({ type: 'wuf:translate-text', request: reqOne });
+    const retrySecond = await handleRuntimeMessage({ type: 'wuf:translate-text', request: reqTwo });
     assert.equal(retryFirst.ok, true);
     assert.equal(retryFirst.data.cached, 1);
     assert.equal(retrySecond.ok, true);
@@ -564,7 +511,7 @@ test('Local LLM webpage cache isolates by endpoint, model, language, prompt, and
     ]) {
       mutate();
       const before = calls;
-      const r = await handleRuntimeMessage({ type: 'wuf:wupage-translate', request: reqOne });
+      const r = await handleRuntimeMessage({ type: 'wuf:translate-text', request: reqOne });
       assert.equal(r.ok, true, JSON.stringify(r));
       assert.equal(calls, before + 1);
     }
@@ -607,7 +554,7 @@ test('Local LLM webpage translation cancels cleanly during cold start and mid-pa
     };
 
     const wakeReq = handleRuntimeMessage({
-      type: 'wuf:wupage-translate',
+      type: 'wuf:translate-text',
       requestId: 'cold-cancel',
       request: { texts: ['Wake test'], targetLanguage: 'zh-TW', engine: 'openai-compat-local', purpose: 'webpage', preservePlaceholders: true },
     }, sender);
@@ -646,7 +593,7 @@ test('Local LLM webpage translation cancels cleanly during cold start and mid-pa
     };
 
     const midReq = handleRuntimeMessage({
-      type: 'wuf:wupage-translate',
+      type: 'wuf:translate-text',
       requestId: 'mid-cancel',
       request: { texts: [twoChunkText], paragraphIds: ['p-mid'], targetLanguage: 'zh-TW', engine: 'openai-compat-local', purpose: 'webpage', preservePlaceholders: true },
     }, sender);
@@ -662,27 +609,27 @@ test('Local LLM webpage translation cancels cleanly during cold start and mid-pa
 });
 
 test('Local LLM webpage flow preserves paired link markers, validates edge cases, repairs dropped markers, and hits cache', async () => {
-  const singleLinkSource = 'See ⟪WUPAGE0⟫the guide⟪WUPAGE1⟫ to finish setup.';
-  const multiLinkSource = 'Compare ⟪WUPAGE0⟫Read more⟪WUPAGE1⟫ and ⟪WUPAGE2⟫Read more⟪WUPAGE3⟫ alongside ⟪WUPAGE4⟫.';
+  const singleLinkSource = 'See ⟪WUF_LINK0⟫the guide⟪WUF_LINK1⟫ to finish setup.';
+  const multiLinkSource = 'Compare ⟪WUF_LINK0⟫Read more⟪WUF_LINK1⟫ and ⟪WUF_LINK2⟫Read more⟪WUF_LINK3⟫ alongside ⟪WUF_LINK4⟫.';
 
   assert.deepEqual(
     extractProtectedLinkPairs(singleLinkSource).map(p => [p.openMarker, p.closeMarker]),
-    [['⟪WUPAGE0⟫', '⟪WUPAGE1⟫']],
+    [['⟪WUF_LINK0⟫', '⟪WUF_LINK1⟫']],
   );
   assert.deepEqual(
     extractProtectedLinkPairs(multiLinkSource).map(p => [p.openMarker, p.closeMarker]),
-    [['⟪WUPAGE0⟫', '⟪WUPAGE1⟫'], ['⟪WUPAGE2⟫', '⟪WUPAGE3⟫']],
+    [['⟪WUF_LINK0⟫', '⟪WUF_LINK1⟫'], ['⟪WUF_LINK2⟫', '⟪WUF_LINK3⟫']],
   );
-  assert.deepEqual(extractProtectedLinkPairs('Run ⟪WUPAGE0⟫ and ⟪WUPAGE1⟫ now.'), []);
+  assert.deepEqual(extractProtectedLinkPairs('Run ⟪WUF_LINK0⟫ and ⟪WUF_LINK1⟫ now.'), []);
 
   // Validation rejects dropped, swapped, emptied, and prose-swallowing links
-  assert.equal(validateProtectedWebpageText(singleLinkSource, '請參閱 ⟪WUPAGE0⟫官方指南 以完成設定。'), undefined);
-  assert.equal(validateProtectedWebpageText(singleLinkSource, '請參閱 ⟪WUPAGE1⟫官方指南⟪WUPAGE0⟫ 以完成設定。'), undefined);
-  assert.equal(validateProtectedWebpageText(singleLinkSource, '請參閱 ⟪WUPAGE0⟫   ⟪WUPAGE1⟫ 以完成設定。'), undefined);
-  assert.equal(validateProtectedWebpageText(singleLinkSource, '⟪WUPAGE0⟫請參閱官方指南以完成設定⟪WUPAGE1⟫'), undefined);
+  assert.equal(validateProtectedWebpageText(singleLinkSource, '請參閱 ⟪WUF_LINK0⟫官方指南 以完成設定。'), undefined);
+  assert.equal(validateProtectedWebpageText(singleLinkSource, '請參閱 ⟪WUF_LINK1⟫官方指南⟪WUF_LINK0⟫ 以完成設定。'), undefined);
+  assert.equal(validateProtectedWebpageText(singleLinkSource, '請參閱 ⟪WUF_LINK0⟫   ⟪WUF_LINK1⟫ 以完成設定。'), undefined);
+  assert.equal(validateProtectedWebpageText(singleLinkSource, '⟪WUF_LINK0⟫請參閱官方指南以完成設定⟪WUF_LINK1⟫'), undefined);
   assert.equal(
-    validateProtectedWebpageText(singleLinkSource, '請參閱 ⟪WUPAGE0⟫指南⟪WUPAGE1⟫ 以完成設定。'),
-    '請參閱 ⟪WUPAGE0⟫指南⟪WUPAGE1⟫ 以完成設定。',
+    validateProtectedWebpageText(singleLinkSource, '請參閱 ⟪WUF_LINK0⟫指南⟪WUF_LINK1⟫ 以完成設定。'),
+    '請參閱 ⟪WUF_LINK0⟫指南⟪WUF_LINK1⟫ 以完成設定。',
   );
 
   // Repair restores dropped link markers cleanly in prose + link fragments
@@ -692,10 +639,10 @@ test('Local LLM webpage flow preserves paired link markers, validates edge cases
     if (fragment === 'to finish setup.') return '以完成設定。';
     return fragment;
   });
-  assert.equal(repaired, '請參閱 ⟪WUPAGE0⟫指南⟪WUPAGE1⟫ 以完成設定。');
+  assert.equal(repaired, '請參閱 ⟪WUF_LINK0⟫指南⟪WUF_LINK1⟫ 以完成設定。');
 
   // Sentence splitter keeps each paired link sentence separate rather than merging multiple link sentences
-  const twoLinkSentences = 'First sentence checks ⟪WUPAGE0⟫Website⟪WUPAGE1⟫ for info. Second sentence checks ⟪WUPAGE2⟫Releases⟪WUPAGE3⟫ today.';
+  const twoLinkSentences = 'First sentence checks ⟪WUF_LINK0⟫Website⟪WUF_LINK1⟫ for info. Second sentence checks ⟪WUF_LINK2⟫Releases⟪WUF_LINK3⟫ today.';
   const chunks = splitParagraphIntoSentenceChunks(twoLinkSentences, { paragraphId: 'p-links', maxChunkChars: 350 });
   assert.equal(chunks.length, 2);
 
@@ -708,7 +655,7 @@ test('Local LLM webpage flow preserves paired link markers, validates edge cases
 
   try {
     await handleRuntimeMessage({ type: 'wuf:clear-cache' });
-    const readmeSource = '⟪WUPAGE0⟫Recipe Lab Studio⟪WUPAGE1⟫ on iPhone handles the full camera workflow.';
+    const readmeSource = '⟪WUF_LINK0⟫Recipe Lab Studio⟪WUF_LINK1⟫ on iPhone handles the full camera workflow.';
     globalThis.fetch = async (url, init = {}) => {
       const u = String(url);
       if (u.endsWith('/api/status')) {
@@ -718,9 +665,9 @@ test('Local LLM webpage flow preserves paired link markers, validates edge cases
         completionCalls++;
         const body = JSON.parse(String(init.body || '{}'));
         const userText = String(body.messages.at(-1)?.content ?? '');
-        if (userText.includes('⟪WUPAGE1⟫') && userText.includes('handles the full camera workflow')) {
-          // Simulate model dropping closing marker ⟪WUPAGE1⟫
-          return Response.json({ choices: [{ message: { content: '⟪WUPAGE0⟫Recipe Lab Studio在iPhone上處理完整相機流程。' } }] });
+        if (userText.includes('⟪WUF_LINK1⟫') && userText.includes('handles the full camera workflow')) {
+          // Simulate model dropping closing marker ⟪WUF_LINK1⟫
+          return Response.json({ choices: [{ message: { content: '⟪WUF_LINK0⟫Recipe Lab Studio在iPhone上處理完整相機流程。' } }] });
         }
         if (userText === 'Recipe Lab Studio') {
           return Response.json({ choices: [{ message: { content: '配方實驗室工作室' } }] });
@@ -731,7 +678,7 @@ test('Local LLM webpage flow preserves paired link markers, validates edge cases
     };
 
     const req = {
-      type: 'wuf:wupage-translate',
+      type: 'wuf:translate-text',
       requestId: 'links-first',
       request: {
         texts: [readmeSource],
@@ -744,7 +691,7 @@ test('Local LLM webpage flow preserves paired link markers, validates edge cases
     };
     const res1 = await handleRuntimeMessage(req, sender);
     assert.equal(res1.ok, true, JSON.stringify(res1));
-    assert.equal(res1.data.translations[0], '⟪WUPAGE0⟫配方實驗室工作室⟪WUPAGE1⟫ 在 iPhone 上處理完整的相機工作流程。');
+    assert.equal(res1.data.translations[0], '⟪WUF_LINK0⟫配方實驗室工作室⟪WUF_LINK1⟫ 在 iPhone 上處理完整的相機工作流程。');
     assert.equal(completionCalls, 3);
 
     const callsAfterFirst = completionCalls;
@@ -766,11 +713,11 @@ test('overlapping webpage IDs cannot orphan the first controller and are reusabl
   const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected provider call'); });
   const sender = { tab: {id: 78}, frameId: 1, documentId: 'same' };
   const request = { texts: ['Cancel me'], engine: 'google-translate', targetLanguage: 'ja', purpose: 'webpage' };
-  const types = ['wuf:wupage-translate', 'wuf:translate-text'];
-  for (const type of types) for (const second of types) {
+  const type = 'wuf:translate-text';
+  for (let attempt = 0; attempt < 2; attempt++) {
     const requestId = 'reusable';
     const first = handleRuntimeMessage({ type, requestId, request }, sender);
-    const duplicate = handleRuntimeMessage({ type: second, requestId, request }, sender);
+    const duplicate = handleRuntimeMessage({ type, requestId, request }, sender);
     await handleRuntimeMessage({ type: 'wuf:cancel-webpage-request', requestId }, sender);
     const [original, collision] = await Promise.all([first, duplicate]);
     assert.equal(original.ok, false);
@@ -811,5 +758,24 @@ test('cancellation isolates every component of the browser sender and request ID
     stopped.add(i);
     runs.forEach(({ text }, j) => assert.equal(active.get(text).aborted, stopped.has(j)));
     assert.equal((await response).ok, false);
+  }
+});
+
+test('Microsoft webpage translation maps language and honors service-test cache bypass', async t => {
+  const oldChrome = globalThis.chrome;
+  t.after(() => { globalThis.chrome = oldChrome; });
+  storage().openccEnabled = false;
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url).endsWith('/translate/auth')) return new Response('test-token');
+    assert.equal(new URL(url).searchParams.get('to'), 'zh-Hant');
+    assert.equal(init.headers.Authorization, 'Bearer test-token');
+    assert.deepEqual(JSON.parse(init.body), [{ Text: 'Hello world' }]);
+    return Response.json([{ translations: [{ text: '你好' + ++calls }] }]);
+  });
+  for (const n of [1, 2]) {
+    const result = await handleRuntimeMessage({ type: 'wuf:translate-text', bypassCache: true,
+      request: { texts: ['Hello world'], targetLanguage: 'zh-TW', engine: 'microsoft-translate', purpose: 'webpage' } });
+    assert.deepEqual(result.data?.translations, ['你好' + n]);
   }
 });

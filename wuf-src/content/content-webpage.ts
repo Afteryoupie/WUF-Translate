@@ -2,9 +2,8 @@ import type { SettingsSnapshotPayload, TranslationResponse } from '../types.ts';
 import { resolvePerformanceConfig } from '../lib/provider-performance.ts';
 import { sendWufRuntimeMessage } from '../lib/runtime-client.ts';
 import { WufDomTranslator } from '../webpage/dom-translator.ts';
-import { WufWuPageTranslator } from '../webpage/wupage-adapter.ts';
 
-let pageTranslator: WufDomTranslator | WufWuPageTranslator | null = null;
+let pageTranslator: WufDomTranslator | null = null;
 let isEditing = false;
 let navigationVersion = 0;
 let suppressStickyClear = false;
@@ -70,7 +69,7 @@ function resolveYouTubeRoot(): ParentNode {
   );
 }
 
-function ensureTranslator(): WufDomTranslator | WufWuPageTranslator {
+function ensureTranslator(): WufDomTranslator {
   if (pageTranslator) return pageTranslator;
   const callbacks = {
     onProgress: showTranslationProgress,
@@ -80,13 +79,9 @@ function ensureTranslator(): WufDomTranslator | WufWuPageTranslator {
       else if (!suppressStickyClear) void sendWufRuntimeMessage({ type: 'wuf:sticky-clear' }).catch(() => {});
     },
   };
-  if (!preserveYouTube) {
-    pageTranslator = new WufWuPageTranslator(callbacks);
-    return pageTranslator;
-  }
   pageTranslator = new WufDomTranslator({
     ...callbacks,
-    root: resolveYouTubeRoot(),
+    root: preserveYouTube ? resolveYouTubeRoot() : document.body,
     doc: document,
     getConfig: async () => {
       const resp = await sendWufRuntimeMessage<SettingsSnapshotPayload>({
@@ -147,8 +142,6 @@ function ensureTranslator(): WufDomTranslator | WufWuPageTranslator {
 
 if (typeof globalThis.chrome !== 'undefined' && globalThis.chrome?.runtime?.onMessage) {
   globalThis.chrome.runtime.onMessage.addListener((msg: unknown, _sender, sendResponse) => {
-    // Whole-page controls belong to the top document; child documents receive
-    // WuPage's browser-identified FRAME_* commands instead.
     if (window !== window.top) return false;
     if (!msg || typeof msg !== 'object') return false;
     const type = (msg as { type?: string }).type;
@@ -178,7 +171,6 @@ if (typeof globalThis.chrome !== 'undefined' && globalThis.chrome?.runtime?.onMe
         translated: tr.translated,
         translating: tr.translating,
         editing: isEditing,
-        ...(tr instanceof WufWuPageTranslator ? { error: tr.error, errorCode: tr.errorCode, retryAt: tr.retryAt } : {}),
         progress: {
           completedUnits: tr.completedUnits,
           totalUnits: tr.totalUnits,
@@ -189,11 +181,10 @@ if (typeof globalThis.chrome !== 'undefined' && globalThis.chrome?.runtime?.onMe
     if (type === 'wuf:toggle-edit') {
       isEditing = !isEditing;
       const targets = document.querySelectorAll<HTMLElement>(
-        '.wuf-bilingual-translation, [data-wuf-injected="true"], .wupage-translation',
+        '.wuf-bilingual-translation, [data-wuf-injected="true"]',
       );
       for (const el of targets) {
         el.contentEditable = isEditing ? 'true' : 'inherit';
-        if (el.classList.contains('wupage-translation')) el.style.pointerEvents = isEditing ? 'auto' : '';
         el.style.outline = isEditing ? '1px dashed #007AFF' : '';
       }
       sendResponse({ ok: true, editing: isEditing });
@@ -242,7 +233,6 @@ if (typeof globalThis.chrome !== 'undefined' && globalThis.chrome?.runtime?.onMe
 }
 
 if (!preserveYouTube) {
-  if (window !== window.top) ensureTranslator();
   let resumeAfterRestore = false;
   window.addEventListener('pagehide', () => {
     navigationVersion++;

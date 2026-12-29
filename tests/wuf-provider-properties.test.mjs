@@ -30,7 +30,7 @@ test('Riva prefix is idempotent across model IDs, target languages and input len
 
 test('protected hyperlink pairs retain text and reject dropped or inverted markers', () => {
   for (let i = 0; i < 32; i++) {
-    const open = '⟪WUPAGE' + i + '⟫', close = '⟪WUPAGE' + (32 + i) + '⟫';
+    const open = '⟪WUF_LINK' + i + '⟫', close = '⟪WUF_LINK' + (32 + i) + '⟫';
     const source = 'Visit ' + open + 'docs' + close + '.';
     for (const label of ['說明', 'ドキュメント', 'docs']) {
       const translated = '閱讀 ' + open + label + close + '。';
@@ -168,8 +168,8 @@ test('Google shares three slots across protected fragments and preserves exact p
   for (const count of [3, 1, 8]) for (const distinct of [count, 1, 2]) {
     calls.length = peak = 0;
     const rows = Array.from({ length: count }, (_, i) => ['A'+i%distinct, 'B'+i%distinct, 'C'+i%distinct]);
-    const render = ([a,b,c], i) => a + '⟪WUPAGE'+i+'⟫' + b + '<<<WUF_END_'+i+'>>>' + c;
-    const texts = [...rows.map(render), '', '  ', '⟪WUPAGE0⟫⟪WUPAGE1⟫'];
+    const render = ([a,b,c], i) => a + '⟪WUF_LINK'+i+'⟫' + b + '<<<WUF_END_'+i+'>>>' + c;
+    const texts = [...rows.map(render), '', '  ', '⟪WUF_LINK0⟫⟪WUF_LINK1⟫'];
     const result = await translateWithGoogle({ texts, targetLanguage: 'ja' });
     assert.equal(peak, 3);
     assert.deepEqual(calls.sort(), [...new Set(rows.flat())].sort());

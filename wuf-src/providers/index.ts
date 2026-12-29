@@ -11,7 +11,7 @@ import { translateWithGoogle } from './google-translate.ts';
 import { translateWithOpenAICompat } from './openai-compat.ts';
 import { translateWithOpenCC } from './opencc.ts';
 import { subtitleRepairPrompt, type DecisionRepairItem } from '../subtitle/subtitle-decisions.ts';
-import { createProvider as createWuPageProvider } from '../vendor/wupage/core/background/providers';
+import { translateMicrosoft } from './microsoft.ts';
 
 export interface ExecuteTranslationOptions {
   signal?: AbortSignal;
@@ -57,8 +57,7 @@ export async function executeTranslation(
   };
 
   if (engine === 'microsoft-translate') {
-    const provider = createWuPageProvider({ id: engine, label: 'Microsoft', type: 'microsoft-web-translate' });
-    const rawTranslations = await provider.translateBatch({ texts, sourceLang: sourceLanguage, targetLang: effectiveTargetLang }, options?.signal);
+    const rawTranslations = await translateMicrosoft(texts, effectiveTargetLang, sourceLanguage, options);
     const { translations, openccApplied } = await maybePostProcessOpenCC(rawTranslations);
     return { translations, engine, effectiveModel: 'microsoft', ...(openccApplied ? { openccApplied } : {}) };
   }
@@ -89,6 +88,10 @@ export async function executeTranslation(
       modelOverride,
       options?.platform,
     );
+    if (purpose === 'webpage' && request.webpageContext) {
+      const instruction = provider.systemPrompt.trim() || 'Translate the following text into ' + effectiveTargetLang + '. Output only the translation.';
+      provider.systemPrompt = instruction + '\nPage context (reference only): ' + JSON.stringify(request.webpageContext);
+    }
     if (purpose === 'subtitle') {
       provider.systemPrompt = subtitleRepairPrompt(
         provider.systemPrompt,

@@ -539,7 +539,7 @@ export async function initOptionsPage(): Promise<void> {
     webpageTestResult.className = 'wuf-test-result testing';
     webpageTestResult.textContent = t(currentLocale, 'options.testingModel');
     try {
-      const response = await sendWufRuntimeMessage<{ translations: string[] }>({ type: 'wuf:wupage-translate', bypassCache: true,
+      const response = await sendWufRuntimeMessage<{ translations: string[] }>({ type: 'wuf:translate-text', bypassCache: true,
         request: { texts: ['Hello world'], sourceLanguage: 'auto', targetLanguage: webpageTargetLang.value.trim() || 'zh-TW',
           engine: webpageEngine.value as TranslationEngineId, purpose: 'webpage', preservePlaceholders: true,
           modelOverride: webpageModelOverride.value.trim() || undefined } });

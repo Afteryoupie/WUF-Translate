@@ -18,8 +18,6 @@ if (manifest.key !== identity.key) {
 
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
-copyFileSync(resolve(srcDir, 'vendor/wupage/NOTICE.md'), resolve(outDir, 'WUPAGE-NOTICE.md'));
-copyFileSync(resolve(srcDir, 'vendor/wupage/UPSTREAM.json'), resolve(outDir, 'WUPAGE-UPSTREAM.json'));
 
 // 1. Write verified manifest.json
 writeFileSync(resolve(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');

@@ -280,17 +280,6 @@ invalidates the marker before filtering, so a replaced comment can be collected.
 The property tests cover both comment renderers, hidden and secondary elements,
 author metadata, duplicate text, failed mounts and repeated retries.
 
-## WuPage parity
-
-Run `WUPAGE_SOURCE=outputs/wupage-oracle-v1.5.5 npm test` with the independent
-source cached locally from upstream commit a6ddfe5f7ad40db875c460148df1fb071f2e53f1.
-All 56 recorded hashes matched. The cache is ignored by Git. Other checkouts
-can point WUPAGE_SOURCE at an independent v1.5.5 checkout.
-
-For short distinct strings and the fixture's default online settings, sizes
-1, 15, 16, 17, 31, 32 and 33 matched upstream request grouping and output.
-This is a bounded check. Character limits can split longer items earlier.
-
 ## Watchdog readiness and authentication (3150de4)
 
 Two concurrent loopback requests for /a/v1 and /b/v1 previously shared
@@ -351,7 +340,7 @@ Computed dynamic paths are outside this argument. The graph test checks the
 emitted module markers for OpenCC and the locale dictionary as well.
 
 After npm run build:store, run
-`WUF_MODULE_ROOT=dist/wuf-store node --test tests/wuf-{module-graph,wupage-edge}.test.mjs`
+`WUF_MODULE_ROOT=dist/wuf-store node --test tests/wuf-module-graph.test.mjs`
 to exercise the actual store directory. The unpacked development JS fell from
 3,667,690 to 2,010,891 bytes. Store JS fell from 2,017,260 to 1,935,760 bytes.
 These uncompressed build measurements do not count as source deletion.

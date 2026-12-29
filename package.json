@@ -1,8 +1,8 @@
 {
   "name": "wuf-translate",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
-  "description": "WUF Translate browser extension with the WuPage webpage translation engine",
+  "description": "WUF Translate browser extension for webpage and subtitle translation",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "scripts": {

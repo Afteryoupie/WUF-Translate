@@ -107,7 +107,7 @@ export async function translateWithGoogle(
   };
 
   // Captured separators occupy odd positions. Only prose enters the shared queue.
-  const rows = texts.map(text => text.split(/(<<<WUF_(?:TAG|END)_\d+>>>|⟪WUPAGE\d+⟫)/g));
+  const rows = texts.map(text => text.split(/(<<<WUF_(?:TAG|END)_\d+>>>|⟪WUF_LINK\d+⟫)/g));
   const translations = new Map<string, string>();
   for (const row of rows) {
     for (let i = 0; i < row.length; i += 2) {
