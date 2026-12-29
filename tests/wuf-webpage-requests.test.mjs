@@ -192,7 +192,11 @@ test('WUF forwards custom temperature, thinkingLevel, extraBodyJson, and fetchTi
     globalThis.setTimeout = (fn, ms, ...args) => {
       scheduledTimeouts.push(ms);
       if (ms === 5000) {
-        return realSetTimeout(fn, 20, ...args);
+        const timer = realSetTimeout(fn, 20, ...args);
+        // fetchWithTimeoutAndCancel unrefs its timer; keep this mocked-fetch timeout ref'd
+        // so Node's event loop stays alive until the 20ms timeout fires.
+        timer.unref = () => timer;
+        return timer;
       }
       return realSetTimeout(fn, ms, ...args);
     };
