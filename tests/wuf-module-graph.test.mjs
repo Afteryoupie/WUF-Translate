@@ -6,6 +6,10 @@ import ts from 'typescript';
 
 test('extension modules share dictionaries and all production imports survive store packaging', () => {
   const root = resolve(process.env.WUF_MODULE_ROOT || 'dist/wuf');
+  if (root === resolve('dist/wuf-store')) {
+    const manifest = JSON.parse(readFileSync(resolve(root, 'manifest.json'), 'utf8'));
+    assert.ok(!Object.hasOwn(manifest, 'key'), 'Edge store manifest must omit key');
+  }
   const graph = new Map();
   function visit(file) {
     if (graph.has(file)) return;

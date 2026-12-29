@@ -119,12 +119,10 @@ if (process.argv.includes('--store')) {
   cpSync(outDir, storeDir, { recursive: true });
   rmSync(resolve(storeDir, 'index.js'), { force: true });
 
-  if (process.argv.includes('--strip-key')) {
-    const storeManifestPath = resolve(storeDir, 'manifest.json');
-    const storeManifest = JSON.parse(readFileSync(storeManifestPath, 'utf8'));
-    delete storeManifest.key;
-    writeFileSync(storeManifestPath, JSON.stringify(storeManifest, null, 2) + '\n', 'utf8');
-  }
+  // Edge assigns the store identity. Keep the fixed ID only for unpacked builds.
+  const storeManifest = { ...manifest };
+  delete storeManifest.key;
+  writeFileSync(resolve(storeDir, 'manifest.json'), JSON.stringify(storeManifest, null, 2) + '\n', 'utf8');
 
   if (process.platform === 'win32') {
     execFileSync(
