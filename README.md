@@ -4,8 +4,9 @@ WUF Translate 是 Chrome／Edge 的瀏覽器擴充功能，幫你把外文網頁
 
 不需要先學會 LLM 的原理。第一次先選一種翻譯方式，確認能看到譯文，再進階調整模型或 Prompt。**一般使用者取得已建置的擴充功能套件後，不需要安裝 Node.js、Python 或編譯工具。**
 
-> **目前安裝狀態（v0.3.0）：已於 [Releases 發布頁](https://github.com/Afteryoupie/WUF-Translate/releases/latest) 提供已建置擴充功能套件 **`WUF-Translate-v0.3.0.zip`**。**
-> GitHub 的 **Code → Download ZIP** 與 **Source code ZIP** 都是原始碼，不能直接載入瀏覽器；請改下載 Releases 附件中的擴充功能 ZIP。
+> **Microsoft Edge 使用者：[從 Edge 增益集商店安裝 WUF Translate](https://microsoftedge.microsoft.com/addons/detail/wuf-translate/dockffamapkapkinnkhhihfibonplamg)，不需要開啟開發人員模式。**
+>
+> **Chrome 或需手動安裝的使用者：**請從 [GitHub Releases](https://github.com/Afteryoupie/WUF-Translate/releases/latest) 下載已建置的擴充功能 ZIP。GitHub 的 **Code → Download ZIP** 與 **Source code ZIP** 都是原始碼，不能直接載入瀏覽器。商店版與 GitHub 手動安裝版的發布版本可能不同。
 >
 > 維護者或自行修改原始碼的人，請依[開發者建置文件](docs/BUILD.md)製作套件；Node.js 是製作套件的工具，不是一般使用者的日常使用需求。
 
@@ -54,6 +55,16 @@ API 可以理解成「讓擴充功能請服務幫忙翻譯的入口」，API 金
 
 ## 2. 載入瀏覽器擴充功能
 
+### A. Microsoft Edge 商店安裝（推薦）
+
+1. 使用桌面版 Microsoft Edge 開啟 [WUF Translate 增益集商店頁面](https://microsoftedge.microsoft.com/addons/detail/wuf-translate/dockffamapkapkinnkhhihfibonplamg)。
+2. 按「取得」（Get），依瀏覽器提示確認新增擴充功能。
+3. 到瀏覽器工具列的「擴充功能」選單將 WUF Translate 釘選，再依第 3 節設定翻譯服務。
+
+如果已手動載入過 WUF Translate，請先匯出設定，再停用舊版，避免兩份擴充功能同時運作。
+
+### B. Chrome／Edge 手動安裝
+
 以下適用於下載[已建置套件](https://github.com/Afteryoupie/WUF-Translate/releases/latest)的使用者；自行建置的人請先完成[建置文件](docs/BUILD.md)，再載入產出的 `dist/wuf`。
 
 1. 從 [Releases](https://github.com/Afteryoupie/WUF-Translate/releases/latest) 下載 **`WUF-Translate-v0.3.0.zip`**（或最新版本的擴充功能 ZIP），解壓縮到固定位置。不要將 Source code ZIP 當成安裝包。
@@ -64,7 +75,7 @@ API 可以理解成「讓擴充功能請服務幫忙翻譯的入口」，API 金
 
 手動載入後，請保留解壓縮的資料夾，瀏覽器仍會從這個位置讀取檔案。尚未設定翻譯服務前，看到 WUF 圖示不代表模型已能運作。
 
-正式上架商店後，會在這裡提供安裝連結；屆時可直接按「新增」，不需要開發人員模式。**目前沒有商店安裝連結，也不會因為載入擴充功能就自動安裝 Watchdog。**
+**無論從商店或手動安裝，擴充功能都不會自動安裝 Watchdog 或下載本機模型。** 若使用 Watchdog，仍須另行安裝。
 
 ## 3. 設定翻譯服務，確認能運作
 
@@ -148,7 +159,7 @@ API 可以理解成「讓擴充功能請服務幫忙翻譯的入口」，API 金
 
 Watchdog 預設閒置約 3 分鐘會讓模型休眠，服務仍在時可由下一筆請求重新載入。若整個 Watchdog 已退出，要先手動開啟程式，或事先依 [Watchdog 指南](https://github.com/Afteryoupie/WUF-Watchdog#readme)註冊 Native Host（瀏覽器連接功能），才能從瀏覽器喚醒。**註冊連接功能與設定登入自動啟動是兩回事。**
 
-目前自動喚醒使用的 WUF Translate 識別碼為 `iecdpfnjngfljdlpookikhidlbfbmidb`。若你自行修改擴充功能身分，或日後商店版使用不同識別碼，需要配合更新 Watchdog 註冊；仍可先手動啟動 Watchdog，以 API 翻譯。
+手動安裝版的 WUF Translate 識別碼為 `iecdpfnjngfljdlpookikhidlbfbmidb`；Edge 商店版識別碼為 `dockffamapkapkinnkhhihfibonplamg`。自動喚醒須在 Watchdog 的 Native Host 註冊中允許所安裝版本的識別碼。若未支援該識別碼，仍可先手動啟動 Watchdog，以 API 翻譯。
 
 ## 安裝與翻譯遇到問題
 
@@ -176,13 +187,13 @@ Watchdog 預設閒置約 3 分鐘會讓模型休眠，服務仍在時可由下�
 - **本機模型**：請求送到設定的地址。Watchdog 的本機 Apple／GGUF 流程在電腦上處理；若另設會轉送的後端，仍以該後端為準。下載程式、模型及來源網頁需要網路。
 - **設定與金鑰**：設定保存在瀏覽器儲存空間，API 金鑰另存本機區域，不包含在設定匯出中。匯出檔仍可能含服務網址及個人偏好，分享前先查看。
 
-WUF 需要網站存取權才能讀取與翻譯網頁。可在瀏覽器的擴充功能詳細資料中限制網站存取權；限制後，相關網站的翻譯也會受影響。
+WUF 需要網站存取權才能讀取與翻譯網頁。可在瀏覽器的擴充功能詳細資料中限制網站存取權；限制後，相關網站的翻譯也會受影響。詳細資料處理方式請參閱[隱私權政策](PRIVACY.md)。
 
 ## 更新、備份與移除
 
 1. 在設定 →「備份與重設」匯出設定。移除或換電腦前先備份；匯入後需重新填 API 金鑰。
 2. 手動載入者取得新版已建置套件後，更新原套件資料夾；若更換位置，需重新選擇載入位置。
-3. 到擴充功能管理頁按 WUF 的「重新載入」，再重新整理已開啟的網頁與 YouTube 分頁。自行建置者要先重新建置；未來商店版則依瀏覽器機制更新。
+3. 到擴充功能管理頁按 WUF 的「重新載入」，再重新整理已開啟的網頁與 YouTube 分頁。自行建置者要先重新建置。Edge 商店版依瀏覽器機制更新，不需要手動下載 ZIP。
 
 移除時，在瀏覽器擴充功能管理頁按「移除」，再刪除不需要的套件資料夾。**移除 WUF Translate 不會移除 Watchdog、模型或 Native Host 註冊**；要一併移除時，另依 [Watchdog 移除指南](https://github.com/Afteryoupie/WUF-Watchdog#移除)操作。
 
