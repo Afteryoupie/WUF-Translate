@@ -183,6 +183,7 @@ export async function initPopup(): Promise<void> {
   }
 
   // 2. Refresh Translate Action Button state
+  let lastPagePhase: 'original' | 'translating' | 'translated' | undefined;
   const refreshPageState = async () => {
     const tab = await getActiveTab();
     if (!tab?.id || !translateBtn || !translateLabel) return;
@@ -200,6 +201,13 @@ export async function initPopup(): Promise<void> {
       if (stateResp?.ok) {
         isTranslated = Boolean(stateResp.translated);
         isTranslating = Boolean(stateResp.translating);
+        // The model may have started after the opening probe. A short page
+        // can go directly from original to translated between polls.
+        const phase = isTranslating ? 'translating' : isTranslated ? 'translated' : 'original';
+        if (phase === 'translated' && lastPagePhase && lastPagePhase !== phase) {
+          void refreshWatchdog();
+        }
+        lastPagePhase = phase;
         isEditing = Boolean(stateResp.editing);
         translationError = typeof stateResp.error === 'string' ? stateResp.error : '';
         progressInfo = (stateResp.progress as { completedUnits?: number; totalUnits?: number }) || null;
